@@ -48,6 +48,8 @@ dependency_overrides:
     path: packages/media_kit_video
   shared_preferences_windows:
     path: packages/shared_preferences_windows
+  flutter_inappwebview_linux:
+    path: packages/flutter_inappwebview_linux_stub
 
 flutter:
   config:
