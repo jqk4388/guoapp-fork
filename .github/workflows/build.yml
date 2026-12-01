@@ -301,13 +301,18 @@ jobs:
         run: |
           set -euo pipefail
           flutter pub get --enforce-lockfile
-          flag_file=$(find "$HOME/.pub-cache" -path '*flutter_inappwebview_linux-*/linux/CMakeLists.txt' -print -quit)
-          if [ -z "$flag_file" ]; then
-            echo "找不到 flutter_inappwebview_linux 的 CMakeLists.txt" >&2
+          plugin=$(find "$HOME/.pub-cache/hosted/pub.dev" -maxdepth 1 -type d -name 'flutter_inappwebview_linux-*' -print -quit)
+          if [ -z "$plugin" ]; then
+            echo "找不到 flutter_inappwebview_linux 插件目录" >&2
             exit 1
           fi
+          flag_file="$plugin/linux/CMakeLists.txt"
           sed -i 's/ -Wno-deprecated-literal-operator//' "$flag_file"
-          grep -n 'Wno-' "$flag_file"
+          if grep -q 'Wno-deprecated-literal-operator' "$flag_file"; then
+            echo "告警参数仍然存在：$flag_file" >&2
+            exit 1
+          fi
+          echo "patched $flag_file"
       - name: Build Linux AppImage
         run: python scripts/build_linux.py
       - uses: actions/upload-artifact@v4
