@@ -198,7 +198,7 @@ jobs:
 
   ios:
     needs: prepare
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
