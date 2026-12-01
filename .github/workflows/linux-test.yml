@@ -46,7 +46,7 @@ jobs:
             exit 1
           fi
           sed -i 's/ -Wno-deprecated-literal-operator//' "$flag_file"
-          grep -m3 -n 'CMAKE_CXX_FLAGS' "$flag_file"
+          echo "patched $flag_file"
       - name: Build Linux AppImage
         run: python scripts/build_linux.py
       - uses: actions/upload-artifact@v4
