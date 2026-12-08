@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -143,5 +144,56 @@ func TestResolveUpdateDownloadRejectsForeignURL(t *testing.T) {
 	_, err := engine.resolveUpdateDownload(context.Background(), "https://evil.example/releases/download/a/b.apk")
 	if err == nil || !strings.Contains(err.Error(), "不属于本项目") {
 		t.Fatalf("expected foreign URL rejection, got: %v", err)
+	}
+}
+
+func TestCheckUpdateUsesGitHubReleasesWithoutServer(t *testing.T) {
+	originalProject := nativeProjectURL
+	originalServer := nativeUpdateServer
+	originalAPI := nativeGitHubAPI
+	t.Cleanup(func() {
+		nativeProjectURL = originalProject
+		nativeUpdateServer = originalServer
+		nativeGitHubAPI = originalAPI
+	})
+	nativeProjectURL = "https://github.com/jqk4388/guoapp-fork/"
+	nativeUpdateServer = ""
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/jqk4388/guoapp-fork/releases" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"tag_name":"app-pre-release","html_url":"https://github.com/jqk4388/guoapp-fork/releases/tag/app-pre-release","prerelease":true},
+			{"tag_name":"app-v2.0.9-1","html_url":"https://github.com/jqk4388/guoapp-fork/releases/tag/app-v2.0.9-1","draft":true},
+			{"tag_name":"app-v2.0.8-122","html_url":"https://github.com/jqk4388/guoapp-fork/releases/tag/app-v2.0.8-122"},
+			{"tag_name":"app-v2.0.9-123","html_url":"https://github.com/jqk4388/guoapp-fork/releases/tag/app-v2.0.9-123"},
+			{"tag_name":"app-v2.0.9-5","html_url":"https://github.com/jqk4388/guoapp-fork/releases/tag/app-v2.0.9-5"},
+			{"tag_name":"app-v2.0.9-4","html_url":"https://github.com/jqk4388/guoapp-fork/releases/tag/app-v2.0.9-4"}
+		]`))
+	}))
+	defer server.Close()
+	nativeGitHubAPI = server.URL
+	engine := &nativeEngine{downloader: &Downloader{client: server.Client()}}
+
+	update, err := engine.checkUpdate(context.Background(), "2.0.8+122")
+	if err != nil {
+		t.Fatalf("checkUpdate failed: %v", err)
+	}
+	if !update.Available || update.Version != "2.0.9+123" {
+		t.Fatalf("update = %+v, want 2.0.9+123", update)
+	}
+	want := "https://github.com/jqk4388/guoapp-fork/releases/download/app-v2.0.9-123/guoapp-2.0.9%2B123-arm64-v8a.apk"
+	if runtime.GOOS == "android" && update.DownloadURL != want {
+		t.Fatalf("download url = %q, want %q", update.DownloadURL, want)
+	}
+	if _, err = engine.checkUpdate(context.Background(), "2.0.9+123"); err != nil {
+		t.Fatalf("checkUpdate at latest failed: %v", err)
+	}
+
+	if owner, repo, ok := nativeGitHubRepository(); !ok || owner != "jqk4388" || repo != "guoapp-fork" {
+		t.Fatalf("nativeGitHubRepository = %q %q %v", owner, repo, ok)
 	}
 }

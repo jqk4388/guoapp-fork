@@ -18,6 +18,50 @@ import (
 	"testing/fstest"
 )
 
+func TestBundledCloudUpdateArtifactMatchesBundledModule(t *testing.T) {
+	publicKey, err := managedModulePublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join("..", "..", "cloud-update", "v1", "modules", "hongguo")
+	raw, err := os.ReadFile(filepath.Join(root, "latest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, selectedAPI, found, err := parseManagedModuleRelease(raw)
+	if err != nil || !found {
+		t.Fatalf("parse latest.json: found=%v err=%v", found, err)
+	}
+	raw, err = os.ReadFile(filepath.Join(root, release.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = verifyManagedModulePackage(raw, release, publicKey); err != nil {
+		t.Fatal(err)
+	}
+	manifest, code, err := modulePackageFiles(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module, err := parseModule(manifest, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if module.manifest.Version != release.Version || module.manifest.API != selectedAPI {
+		t.Fatalf("artifact %s api %d, manifest %s api %d", release.Version, selectedAPI, module.manifest.Version, module.manifest.API)
+	}
+	bundled := filepath.Join("bundled", "hongguo")
+	for name, data := range map[string][]byte{moduleManifest: manifest, "main.js": code} {
+		current, err := os.ReadFile(filepath.Join(bundled, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(current) != string(data) {
+			t.Fatalf("cloud-update 里的 %s 与内置模块不一致，请重新运行 go run ./cmd/module-update", name)
+		}
+	}
+}
+
 func TestManagedModuleCloudUpdateFailoverVerifyAndPreserveState(t *testing.T) {
 	example := filepath.Join("..", "module_example", "jsexample")
 	baseManifest, err := os.ReadFile(filepath.Join(example, moduleManifest))

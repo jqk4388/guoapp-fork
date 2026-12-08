@@ -1,0 +1,55 @@
+name: 发布内置模块云更新
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "native/core/bundled/**"
+      - "native/cmd/module-update/**"
+      - ".github/workflows/publish-module-update.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-module-update
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/go.mod
+
+      - name: 签名并生成云更新清单
+        env:
+          MODULE_UPDATE_PRIVATE_KEY: ${{ secrets.MODULE_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MODULE_UPDATE_PRIVATE_KEY" ]; then
+            echo "未配置 \`MODULE_UPDATE_PRIVATE_KEY\`，已跳过。请在本仓库 Settings › Secrets and variables › Actions 添加 Ed25519 私钥（Base64 种子）。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cd native
+          for dir in core/bundled/*/; do
+            [ -f "$dir/manifest.json" ] || continue
+            go run ./cmd/module-update -module "$dir" -key "$MODULE_UPDATE_PRIVATE_KEY" -out ../cloud-update
+          done
+
+      - name: 提交云更新产物
+        run: |
+          set -euo pipefail
+          git add cloud-update
+          if git diff --cached --quiet; then
+            echo "云更新产物无变化。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "更新内置模块云更新产物"
+          git push

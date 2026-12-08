@@ -44,11 +44,5 @@ func (engine *nativeEngine) sourceAccount(ctx context.Context, source, command s
 	if !ok {
 		return nil, errNativeBuildSource
 	}
-	result, err := account.Account(ctx, command, payload)
-	if err != nil && command == "" {
-		if fallback, fallbackErr := account.Account(ctx, "status", payload); fallbackErr == nil {
-			return fallback, nil
-		}
-	}
-	return result, err
+	return account.Account(ctx, command, payload)
 }

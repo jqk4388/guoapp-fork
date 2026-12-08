@@ -227,13 +227,6 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
       }
       payload[field.key] = value;
     }
-    if (_config?.fields.isEmpty ?? false) {
-      final identifier = payload['identifier'];
-      if (identifier != null) {
-        payload.putIfAbsent('account', () => identifier);
-        payload.putIfAbsent('username', () => identifier);
-      }
-    }
     return payload;
   }
 

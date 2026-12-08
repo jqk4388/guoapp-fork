@@ -22,7 +22,22 @@ import (
 
 var nativeUpdateServer = ""
 
-var nativeProjectURL = ""
+var nativeProjectURL = "https://github.com/jqk4388/guoapp-fork"
+
+var nativeGitHubAPI = "https://api.github.com"
+
+var nativeReleaseTagPattern = regexp.MustCompile(`^app-v(\d+\.\d+\.\d+)-(\d+)$`)
+
+const nativeGitHubReleasesLimit = 30
+
+const nativeGitHubReleasesBytes = 1 << 20
+
+type nativeGitHubRelease struct {
+	TagName    string `json:"tag_name"`
+	HTMLURL    string `json:"html_url"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+}
 
 var releaseMirrorPrefixes = []string{
 	"https://gh-proxy.org/",
@@ -70,6 +85,25 @@ func nativeAppBuildNumber(version string) (int, bool) {
 	}
 	number, err := strconv.Atoi(match[1])
 	return number, err == nil
+}
+
+func nativeGitHubRepository() (string, string, bool) {
+	project := strings.TrimRight(strings.TrimSpace(nativeProjectURL), "/")
+	owner, repo, found := strings.Cut(strings.TrimPrefix(project, "https://github.com/"), "/")
+	repo, _, _ = strings.Cut(repo, "/")
+	if !found || owner == "" || repo == "" {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
+func nativeReleaseTagVersion(tag string) (string, int, bool) {
+	match := nativeReleaseTagPattern.FindStringSubmatch(tag)
+	if match == nil {
+		return "", 0, false
+	}
+	number, err := strconv.Atoi(match[2])
+	return match[1] + "+" + match[2], number, err == nil
 }
 
 func (engine *nativeEngine) installID() (string, error) {
@@ -137,18 +171,22 @@ func (engine *nativeEngine) checkUpdate(ctx context.Context, version string) (na
 		return nativeUpdate{}, errors.New("应用版本号无效")
 	}
 	servers := nativeUpdateServers()
-	if len(servers) == 0 {
-		return nativeUpdate{}, errors.New("这个安装包没有配置更新服务器，无法检查更新")
-	}
 	var latest nativeUpdate
 	var err error
-	for _, server := range servers {
-		if latest, err = engine.fetchLatest(ctx, server); err == nil || ctx.Err() != nil {
-			break
+	if len(servers) == 0 {
+		latest, err = engine.fetchLatestGitHubRelease(ctx)
+	} else {
+		for _, server := range servers {
+			if latest, err = engine.fetchLatest(ctx, server); err == nil || ctx.Err() != nil {
+				break
+			}
+		}
+		if err != nil {
+			err = fmt.Errorf("更新服务器请求失败：%w", err)
 		}
 	}
 	if err != nil {
-		return nativeUpdate{}, fmt.Errorf("更新服务器请求失败：%w", err)
+		return nativeUpdate{}, err
 	}
 	number, valid := nativeAppBuildNumber(latest.Version)
 	if !valid {
@@ -325,4 +363,48 @@ func (engine *nativeEngine) fetchLatest(ctx context.Context, server string) (nat
 	}
 	var latest nativeUpdate
 	return latest, json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&latest)
+}
+
+func (engine *nativeEngine) fetchLatestGitHubRelease(ctx context.Context) (nativeUpdate, error) {
+	owner, repo, ok := nativeGitHubRepository()
+	if !ok {
+		return nativeUpdate{}, errors.New("这个安装包没有配置项目地址，无法检查更新")
+	}
+	address := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=%d", nativeGitHubAPI, owner, repo, nativeGitHubReleasesLimit)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return nativeUpdate{}, err
+	}
+	request.Header.Set("Accept", "application/vnd.github+json")
+	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	request.Header.Set("User-Agent", managedModuleClient)
+	response, err := engine.downloader.client.Do(request)
+	if err != nil {
+		return nativeUpdate{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nativeUpdate{}, fmt.Errorf("检查更新失败：HTTP %d", response.StatusCode)
+	}
+	var releases []nativeGitHubRelease
+	if err = json.NewDecoder(io.LimitReader(response.Body, nativeGitHubReleasesBytes)).Decode(&releases); err != nil {
+		return nativeUpdate{}, fmt.Errorf("发布列表解析失败：%w", err)
+	}
+	var latest nativeUpdate
+	highest := 0
+	for _, release := range releases {
+		if release.Draft || release.Prerelease {
+			continue
+		}
+		version, number, ok := nativeReleaseTagVersion(release.TagName)
+		if !ok || number <= highest {
+			continue
+		}
+		latest = nativeUpdate{Version: version, URL: release.HTMLURL}
+		highest = number
+	}
+	if highest == 0 {
+		return nativeUpdate{}, errors.New("项目尚未发布任何正式版本")
+	}
+	return latest, nil
 }

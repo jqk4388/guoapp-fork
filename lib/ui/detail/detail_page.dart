@@ -707,16 +707,7 @@ class _DetailPageState extends State<DetailPage> {
                     if (details.drama.sourceUrl.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 8),
-                        child: SizedBox(
-                          width: double.infinity,
-                          height: m.button - 6,
-                          child: OutlinedButton.icon(
-                            key: const ValueKey('detail-copy-link'),
-                            onPressed: () => _copyLink(details),
-                            icon: const Icon(Icons.link_rounded, size: 18),
-                            label: Text(tr('复制链接')),
-                          ),
-                        ),
+                        child: _copyLinkButton(details, m),
                       ),
                   ],
                 ),
@@ -775,6 +766,11 @@ class _DetailPageState extends State<DetailPage> {
             ],
           ),
         ),
+        if (drama.sourceUrl.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: _copyLinkButton(details, m),
+          ),
         if (drama.description.isNotEmpty)
           Padding(
             padding: EdgeInsets.only(top: desktop ? 22 : 20),
@@ -1285,6 +1281,17 @@ class _DetailPageState extends State<DetailPage> {
       ),
       icon: const Icon(Icons.download_rounded),
       label: Text(tr('下载选集')),
+    ),
+  );
+
+  Widget _copyLinkButton(DramaDetails details, _Metrics m) => SizedBox(
+    width: double.infinity,
+    height: m.button - 6,
+    child: OutlinedButton.icon(
+      key: const ValueKey('detail-copy-link'),
+      onPressed: () => _copyLink(details),
+      icon: const Icon(Icons.link_rounded, size: 18),
+      label: Text(tr('复制链接')),
     ),
   );
 
