@@ -21,44 +21,64 @@ import 'download_collections.dart';
 import 'resource_settings.dart';
 import 'diary_service.dart';
 import 'app_update.dart';
-import 'sorani_account.dart';
+import 'source_account.dart';
+import 'slider_captcha_solver.dart';
 import 'source_modules.dart';
 
 typedef _NativeRequest = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _DartRequest = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NativeFree = Void Function(Pointer<Utf8>);
 typedef _DartFree = void Function(Pointer<Utf8>);
+typedef _NativeSymbols = ({
+  DynamicLibrary library,
+  _DartRequest request,
+  _DartFree free,
+});
 
-String _nativeRequest(String body) {
-  final DynamicLibrary library;
+_NativeSymbols? _nativeSymbols;
+
+DynamicLibrary _openNativeLibrary() {
   if (Platform.isAndroid) {
-    library = DynamicLibrary.open('libduanju_core.so');
-  } else if (Platform.isLinux) {
+    return DynamicLibrary.open('libduanju_core.so');
+  }
+  if (Platform.isLinux) {
     final bundled = path.join(
       path.dirname(Platform.resolvedExecutable),
       'lib',
       'libduanju_core.so',
     );
-    library = DynamicLibrary.open(
+    return DynamicLibrary.open(
       File(bundled).existsSync() ? bundled : 'libduanju_core.so',
     );
-  } else if (Platform.isWindows) {
-    library = DynamicLibrary.open(
+  }
+  if (Platform.isWindows) {
+    return DynamicLibrary.open(
       path.join(path.dirname(Platform.resolvedExecutable), 'duanju_core.dll'),
     );
-  } else if (Platform.isIOS || Platform.isMacOS) {
-    library = DynamicLibrary.process();
-  } else {
-    throw UnsupportedError(tr('当前支持 Android、iOS、Windows、macOS 和 Linux'));
   }
+  if (Platform.isIOS || Platform.isMacOS) {
+    return DynamicLibrary.process();
+  }
+  throw UnsupportedError(tr('当前支持 Android、iOS、Windows、macOS 和 Linux'));
+}
+
+_NativeSymbols _resolveNativeSymbols() {
+  final cached = _nativeSymbols;
+  if (cached != null) return cached;
+  final library = _openNativeLibrary();
   final request = library.lookupFunction<_NativeRequest, _DartRequest>(
     'DuanjuRequest',
   );
   final free = library.lookupFunction<_NativeFree, _DartFree>('DuanjuFree');
+  return _nativeSymbols = (library: library, request: request, free: free);
+}
+
+String _nativeRequest(String body) {
+  final symbols = _resolveNativeSymbols();
   final input = body.toNativeUtf8();
   Pointer<Utf8> output = nullptr;
   try {
-    output = request(input);
+    output = symbols.request(input);
     if (output == nullptr) {
       throw StateError(tr('本地核心没有返回结果'));
     }
@@ -66,7 +86,7 @@ String _nativeRequest(String body) {
   } finally {
     malloc.free(input);
     if (output != nullptr) {
-      free(output);
+      symbols.free(output);
     }
   }
 }
@@ -120,15 +140,38 @@ abstract final class _NativeWorkers {
 }
 
 class AppFailure implements Exception {
-  AppFailure(this.message, {this.code = ''});
+  AppFailure(this.message, {this.code = '', this.retryAt});
+
+  factory AppFailure.fromNative(Map<String, dynamic> response) {
+    final retryAt = response['retryAt'];
+    return AppFailure(
+      response['error'] as String? ?? tr('读取失败，请重试'),
+      code: response['code'] as String? ?? '',
+      retryAt: retryAt is String ? DateTime.tryParse(retryAt) : null,
+    );
+  }
+
+  final DateTime? retryAt;
   final String message;
   final String code;
   @override
   String toString() => message;
 }
 
+class CoverAsset {
+  const CoverAsset.file(this.path) : bytes = null;
+  const CoverAsset.memory(this.bytes) : path = null;
+  final String? path;
+  final Uint8List? bytes;
+}
+
 abstract class AppRepository {
-  Future<void> recordVideoDiagnostic(String message) async {
+  Future<void> syncIncognito(String mode, {bool clear = false}) async {}
+  Future<void> resetNetwork() async {}
+  Future<void> recordVideoDiagnostic(
+    String message, {
+    String source = '',
+  }) async {
     DiaryService.add('[Video] $message');
   }
 
@@ -137,6 +180,16 @@ abstract class AppRepository {
     ResourceSettings settings,
   ) async => throw AppFailure(tr('当前环境不支持资源设置'));
   final catalogUpdates = CatalogUpdates();
+  final _downloadListeners = <VoidCallback>[];
+  void addDownloadListener(VoidCallback listener) =>
+      _downloadListeners.add(listener);
+  void removeDownloadListener(VoidCallback listener) =>
+      _downloadListeners.remove(listener);
+  void notifyDownloadsChanged() {
+    for (final listener in List.of(_downloadListeners)) {
+      listener();
+    }
+  }
   Future<void> cancelPreload() async {}
   Future<PlaybackPlan?> preload(
     Drama drama,
@@ -166,8 +219,12 @@ abstract class AppRepository {
   Future<void> cancelRecommendations() async {}
   Future<Drama?> supplementMetadata(Drama drama) async => null;
   Future<List<DramaSeason>> seasons(Drama drama) async => const [];
-  Future<Drama> followCheck(Drama drama) async => (await detail(drama)).drama;
-  Future<List<DramaSeason>> followSeasons(Drama drama) async => seasons(drama);
+  Future<Drama> followCheck(Drama drama, {bool force = false}) async =>
+      (await detail(drama)).drama;
+  Future<List<DramaSeason>> followSeasons(
+    Drama drama, {
+    bool force = false,
+  }) async => seasons(drama);
   Future<CatalogPage> recommendations(
     String source,
     String genre, {
@@ -259,24 +316,23 @@ abstract class AppRepository {
     int quality = 0,
   }) => resolve(drama, episode, quality: quality);
   Future<AppUpdate?> checkUpdate(String version) async => null;
+  Future<String> resolveUpdateDownload(String url) async => url;
   Future<void> reportUsage(String version) async {}
   Future<bool> sourceDevices(String source, {bool register = false}) async =>
       true;
-  Future<Map<String, dynamic>> sourceAccount(
+  Future<SourceAccount> sourceAccount(String source) async =>
+      const SourceAccount();
+  Future<SliderCaptcha> sourceAccountCaptcha(String source) async =>
+      throw AppFailure(tr('当前版本不支持登录此站源'));
+  Future<SourceAccount> sourceAccountLogin(
     String source,
-    String command, {
-    Map<String, dynamic>? payload,
-  }) async => const <String, dynamic>{};
-  Future<SoraniAccount> soraniAccount() async => const SoraniAccount();
-  Future<SoraniCaptcha> soraniCaptcha() async =>
-      throw AppFailure(tr('当前版本不支持登录青空次元'));
-  Future<SoraniAccount> soraniLogin({
-    required String identifier,
-    required String password,
-    required String captchaId,
-    required SoraniCaptchaTrack track,
-  }) async => throw AppFailure(tr('当前版本不支持登录青空次元'));
-  Future<SoraniAccount> soraniLogout() async => const SoraniAccount();
+    Map<String, Object?> payload,
+  ) async => throw AppFailure(tr('当前版本不支持登录此站源'));
+  Future<SourceAccount> sourceAccountLogout(String source) async =>
+      const SourceAccount();
+  Future<String> installId() async => '';
+  Future<SourceAccount> ensureGuestSourceAccount(String source) async =>
+      sourceAccount(source);
   Future<void> initialize();
   Future<CatalogPage> catalog(
     String source, {
@@ -287,9 +343,10 @@ abstract class AppRepository {
     bool force = false,
   });
   Future<CatalogPage> cached(String source, {String category = ''});
-  Future<String> cover(Drama drama, {bool force = false});
+  Future<CoverAsset> cover(Drama drama, {bool force = false});
   bool coverCached(Drama drama) => false;
   String? knownCover(Drama drama) => null;
+  CoverAsset? cachedCover(Drama drama) => null;
   Future<DramaDetail> detail(Drama drama);
   Future<PlaybackPlan> resolve(Drama drama, Episode episode, {int quality = 0});
   Future<PlaybackPlan> fallback(PlaybackPlan current);
@@ -300,12 +357,14 @@ abstract class AppRepository {
 class NativeRepository extends AppRepository {
   static final _coverDecoder = CoverDecoder();
   static final _coverPaths = <String, String>{};
+  static final _memoryCovers = <String, Uint8List>{};
   NativeRepository({this.background = false});
   final bool background;
   LocalStore? access;
   final _readOwner = DateTime.now().microsecondsSinceEpoch.toString();
   int _readSequence = 0;
   final _activeReads = <String, int>{};
+  bool _initialized = false;
 
   void _adminPermission() {
     if (access != null && (access!.locked || !access!.profile.admin)) {
@@ -397,7 +456,7 @@ class NativeRepository extends AppRepository {
     required int startMs,
     required int durationMs,
   }) async {
-    if (plan.session.isEmpty || plan.danmakuId.isEmpty) {
+    if (!plan.hasDanmaku) {
       throw AppFailure(tr('本集暂不支持弹幕'));
     }
     return DanmakuPage.fromJson(
@@ -498,21 +557,26 @@ class NativeRepository extends AppRepository {
   }
 
   @override
-  Future<Drama> followCheck(Drama drama) async {
+  Future<Drama> followCheck(Drama drama, {bool force = false}) async {
     _authorize(drama.source);
     final result = await _call({
       'action': 'followCheck',
       'drama': drama.toJson(),
+      if (force) 'force': true,
     });
     return Drama.fromJson(Map<String, dynamic>.from(result['drama'] as Map));
   }
 
   @override
-  Future<List<DramaSeason>> followSeasons(Drama drama) async {
+  Future<List<DramaSeason>> followSeasons(
+    Drama drama, {
+    bool force = false,
+  }) async {
     _authorize(drama.source);
     final result = await _call({
       'action': 'followSeasons',
       'drama': drama.toJson(),
+      if (force) 'force': true,
     });
     return [
       for (final row in result['items'] as List? ?? const [])
@@ -558,11 +622,7 @@ class NativeRepository extends AppRepository {
     );
   }
 
-  void _authorize(
-    String source, {
-    bool download = false,
-    bool browse = false,
-  }) {
+  void _authorize(String source, {bool download = false, bool browse = false}) {
     if (!SourceSite.isAvailable(source)) {
       throw AppFailure(tr('当前版本不包含此站源'));
     }
@@ -619,6 +679,7 @@ class NativeRepository extends AppRepository {
         'action': 'moveDownloads',
         'directory': directory,
       });
+      notifyDownloadsChanged();
       return (
         path: result['leftover'] as String? ?? '',
         reason: result['leftoverReason'] as String? ?? '',
@@ -645,6 +706,19 @@ class NativeRepository extends AppRepository {
   Future<void> clearCache() async {
     await _call({'action': 'clearCache'});
     _coverPaths.clear();
+    _memoryCovers.clear();
+  }
+
+  @override
+  Future<void> syncIncognito(String mode, {bool clear = false}) async {
+    if (clear) _memoryCovers.clear();
+    await _call({'action': 'setIncognito', 'incognito': mode, 'clear': clear});
+  }
+
+  @override
+  Future<void> resetNetwork() async {
+    if (!_initialized) return;
+    await _call({'action': 'resetNetwork'});
   }
 
   @override
@@ -655,6 +729,7 @@ class NativeRepository extends AppRepository {
     await workLease('storage', 'start');
     try {
       final result = await _call({'action': 'deleteAllData'});
+      notifyDownloadsChanged();
       return [
         for (final item in result['leftover'] as List? ?? const []) '$item',
       ];
@@ -675,8 +750,15 @@ class NativeRepository extends AppRepository {
         ? AppUpdate(
             version: result['version'] as String,
             url: result['url'] as String,
+            downloadUrl: result['downloadUrl'] as String? ?? '',
           )
         : null;
+  }
+
+  @override
+  Future<String> resolveUpdateDownload(String url) async {
+    final result = await _call({'action': 'resolveUpdateDownload', 'url': url});
+    return result['url'] as String;
   }
 
   @override
@@ -693,12 +775,6 @@ class NativeRepository extends AppRepository {
       }))['ready'] ==
       true;
 
-  void _soraniPermission() {
-    if (access != null && (access!.locked || !access!.profile.admin)) {
-      throw AppFailure(tr('仅管理员可登录或退出青空次元账号'));
-    }
-  }
-
   void _sourceAccountPermission() {
     if (access != null && (access!.locked || !access!.profile.admin)) {
       throw AppFailure('仅管理员可登录或退出站源账号');
@@ -706,60 +782,152 @@ class NativeRepository extends AppRepository {
   }
 
   @override
-  Future<Map<String, dynamic>> sourceAccount(
-    String source,
-    String command, {
-    Map<String, dynamic>? payload,
-  }) async {
+  Future<SourceAccount> sourceAccount(String source) async =>
+      SourceAccount.fromJson(
+        await _call({'action': 'sourceAccount', 'source': source}),
+      );
+
+  @override
+  Future<SliderCaptcha> sourceAccountCaptcha(String source) async {
     _sourceAccountPermission();
-    return _call({
-      'action': 'sourceAccount',
-      'source': source,
-      'command': command,
-      'account': ?payload,
-    });
-  }
-
-  @override
-  Future<SoraniAccount> soraniAccount() async =>
-      SoraniAccount.fromJson(await _call({'action': 'soraniAccount'}));
-
-  @override
-  Future<SoraniCaptcha> soraniCaptcha() async {
-    _soraniPermission();
-    return SoraniCaptcha.fromJson(
-      await _call({'action': 'soraniAccount', 'command': 'captcha'}),
-    );
-  }
-
-  @override
-  Future<SoraniAccount> soraniLogin({
-    required String identifier,
-    required String password,
-    required String captchaId,
-    required SoraniCaptchaTrack track,
-  }) async {
-    _soraniPermission();
-    return SoraniAccount.fromJson(
+    return SliderCaptcha.fromJson(
       await _call({
-        'action': 'soraniAccount',
-        'command': 'login',
-        'account': {
-          'identifier': identifier,
-          'password': password,
-          'captchaId': captchaId,
-          'track': track.toJson(),
-        },
+        'action': 'sourceAccount',
+        'source': source,
+        'command': 'captcha',
       }),
     );
   }
 
   @override
-  Future<SoraniAccount> soraniLogout() async {
-    _soraniPermission();
-    return SoraniAccount.fromJson(
-      await _call({'action': 'soraniAccount', 'command': 'logout'}),
+  Future<SourceAccount> sourceAccountLogin(
+    String source,
+    Map<String, Object?> payload,
+  ) async {
+    _sourceAccountPermission();
+    return SourceAccount.fromJson(
+      await _call({
+        'action': 'sourceAccount',
+        'source': source,
+        'command': 'login',
+        'account': payload,
+      }),
     );
+  }
+
+  @override
+  Future<SourceAccount> sourceAccountLogout(String source) async {
+    _sourceAccountPermission();
+    return SourceAccount.fromJson(
+      await _call({
+        'action': 'sourceAccount',
+        'source': source,
+        'command': 'logout',
+      }),
+    );
+  }
+
+  @override
+  Future<String> installId() async =>
+      (await _call({'action': 'installId'}))['id'] as String? ?? '';
+
+  final _guestLogins = <String, Future<SourceAccount>>{};
+
+  @override
+  Future<SourceAccount> ensureGuestSourceAccount(String source) async {
+    _sourceAccountPermission();
+    final pending = _guestLogins[source];
+    if (pending != null) return pending;
+    late final Future<SourceAccount> future;
+    future = _ensureGuestSourceAccount(source).whenComplete(() {
+      if (identical(_guestLogins[source], future)) {
+        _guestLogins.remove(source);
+      }
+    });
+    _guestLogins[source] = future;
+    return future;
+  }
+
+  Future<SourceAccount> _ensureGuestSourceAccount(String source) async {
+    final current = await sourceAccount(source);
+    if (current.loggedIn || !current.guest) return current;
+    final id = (await installId()).trim();
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) {
+      throw AppFailure(tr('设备号无效'));
+    }
+    try {
+      final registered = await _guestAccount(source, 'register', id);
+      if (registered.loggedIn) return registered;
+    } catch (failure) {
+      if (!_guestAccountExists(failure)) rethrow;
+    }
+    return _guestAccount(source, 'login', id);
+  }
+
+  Future<SourceAccount> _guestAccount(
+    String source,
+    String command,
+    String id,
+  ) async {
+    final scene = command == 'register' ? 'register' : 'login';
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final captcha = await _guestCaptcha(source, scene);
+      final track = await solveSliderCaptcha(captcha);
+      try {
+        return SourceAccount.fromJson(
+          await _call({
+            'action': 'sourceAccount',
+            'source': source,
+            'command': command,
+            'account': {
+              'identifier': id,
+              'password': id,
+              'captchaId': captcha.id,
+              'track': track.toJson(),
+            },
+          }),
+        );
+      } catch (failure) {
+        if (attempt == 2 || !_guestCaptchaFailure(failure)) rethrow;
+      }
+    }
+    throw AppFailure(tr('安全验证失败'));
+  }
+
+  Future<SliderCaptcha> _guestCaptcha(String source, String scene) async =>
+      SliderCaptcha.fromJson(
+        await _call({
+          'action': 'sourceAccount',
+          'source': source,
+          'command': 'captcha',
+          'account': {'scene': scene},
+        }),
+      );
+
+  bool _guestCaptchaFailure(Object failure) {
+    final message = '$failure';
+    return message.contains('安全验证') || message.contains('验证码');
+  }
+
+  bool _guestAccountExists(Object failure) {
+    final message = '$failure';
+    return message.contains('已存在') ||
+        message.contains('已注册') ||
+        message.contains('重复') ||
+        message.contains('占用');
+  }
+
+  bool _inputIncognito(Map<String, dynamic> input) {
+    final store = access;
+    if (store == null || store.locked) return false;
+    if (store.incognitoBrowse == 'all') return true;
+    final direct = input['source'];
+    if (direct is String && direct.isNotEmpty) return store.isIncognito(direct);
+    final drama = input['drama'];
+    if (drama is Map && drama['source'] is String) {
+      return store.isIncognito(drama['source'] as String);
+    }
+    return false;
   }
 
   Future<Map<String, dynamic>> _call(Map<String, dynamic> input) async {
@@ -772,7 +940,9 @@ class NativeRepository extends AppRepository {
             'cancelPlayback',
             'cancelRead',
             'updateSystemProxy',
+            'resetNetwork',
             'recordVideoDiagnostic',
+            'setIncognito',
           }.contains(action) ||
           action == 'workLease' && input['command'] == 'end' ||
           action == 'finishConversion' ||
@@ -832,6 +1002,9 @@ class NativeRepository extends AppRepository {
       if (action == 'resolve' && access != null && !access!.canDownload) {
         input['force'] = true;
       }
+      if (!input.containsKey('incognito') && access != null) {
+        input['incognito'] = access!.locked ? 'off' : access!.incognitoBrowse;
+      }
       final body = jsonEncode(input);
       final response = await _NativeWorkers.request(body).timeout(
         Duration(
@@ -847,10 +1020,7 @@ class NativeRepository extends AppRepository {
         ),
       );
       if (response['ok'] != true) {
-        throw AppFailure(
-          response['error'] as String? ?? tr('读取失败，请重试'),
-          code: response['code'] as String? ?? '',
-        );
+        throw AppFailure.fromNative(response);
       }
       final data = response['data'];
       if (!unrestricted && epoch != access?.profileEpoch) {
@@ -885,7 +1055,9 @@ class NativeRepository extends AppRepository {
           }).catchError((Object _) => <String, dynamic>{}),
         );
       }
-      DiaryService.add('[Core] ${input['action']} 超时');
+      if (!_inputIncognito(input)) {
+        DiaryService.add('[Core] ${input['action']} 超时');
+      }
       throw AppFailure(
         const {
               'catalog',
@@ -908,7 +1080,9 @@ class NativeRepository extends AppRepository {
             : tr('操作超时，请重试'),
       );
     } catch (error) {
-      DiaryService.add('[Core] ${input['action']} 调用异常：$error');
+      if (!_inputIncognito(input)) {
+        DiaryService.add('[Core] ${input['action']} 调用异常：$error');
+      }
       final text = '$error';
       throw AppFailure(
         error is UnsupportedError ||
@@ -1005,10 +1179,25 @@ class NativeRepository extends AppRepository {
   }
 
   @override
-  Future<void> recordVideoDiagnostic(String message) async {
+  Future<void> recordVideoDiagnostic(
+    String message, {
+    String source = '',
+  }) async {
+    final store = access;
+    if (store != null &&
+        !store.locked &&
+        (source.isNotEmpty
+            ? store.isIncognito(source)
+            : store.incognitoBrowse == 'all')) {
+      return;
+    }
     debugPrint('[Diary] [Video] $message');
     try {
-      await _call({'action': 'recordVideoDiagnostic', 'message': message});
+      await _call({
+        'action': 'recordVideoDiagnostic',
+        'message': message,
+        if (source.isNotEmpty) 'source': source,
+      });
     } catch (_) {
       DiaryService.add('[Video] $message');
       DiaryService.add('[Video] 写入诊断文件失败');
@@ -1030,6 +1219,7 @@ class NativeRepository extends AppRepository {
       'cache': (await getApplicationCacheDirectory()).path,
       if (external != null) 'downloads': path.join(external.path, 'downloads'),
     });
+    _initialized = true;
     _installSources(build['sources']);
     if (!background) await BackgroundDownloads.prepare();
     if (!background) {
@@ -1089,22 +1279,54 @@ class NativeRepository extends AppRepository {
           'category': category,
         }),
       );
-  @override
-  bool coverCached(Drama drama) =>
-      _coverPaths.containsKey('${drama.id}\u0000${drama.cover}');
+  bool _isCoverIncognito(Drama drama) =>
+      access != null && !access!.locked && access!.isIncognito(drama.source);
 
   @override
-  String? knownCover(Drama drama) =>
-      _coverPaths['${drama.id}\u0000${drama.cover}'];
-
-  @override
-  Future<String> cover(Drama drama, {bool force = false}) async {
+  bool coverCached(Drama drama) {
     final key = '${drama.id}\u0000${drama.cover}';
-    final known = force ? null : _coverPaths[key];
-    if (known != null) {
-      _authorize(drama.source);
-      if (await File(known).exists()) return known;
-      _coverPaths.remove(key);
+    return _isCoverIncognito(drama)
+        ? _memoryCovers.containsKey(key)
+        : _coverPaths.containsKey(key);
+  }
+
+  @override
+  String? knownCover(Drama drama) => _isCoverIncognito(drama)
+      ? null
+      : _coverPaths['${drama.id}\u0000${drama.cover}'];
+
+  @override
+  CoverAsset? cachedCover(Drama drama) {
+    final key = '${drama.id}\u0000${drama.cover}';
+    if (_isCoverIncognito(drama)) {
+      return switch (_memoryCovers[key]) {
+        final bytes? => CoverAsset.memory(bytes),
+        null => null,
+      };
+    }
+    return switch (_coverPaths[key]) {
+      final file? => CoverAsset.file(file),
+      null => null,
+    };
+  }
+
+  @override
+  Future<CoverAsset> cover(Drama drama, {bool force = false}) async {
+    final key = '${drama.id}\u0000${drama.cover}';
+    final incognito = _isCoverIncognito(drama);
+    if (incognito) {
+      final known = force ? null : _memoryCovers[key];
+      if (known != null) {
+        _authorize(drama.source);
+        return CoverAsset.memory(known);
+      }
+    } else {
+      final known = force ? null : _coverPaths[key];
+      if (known != null) {
+        _authorize(drama.source);
+        if (await File(known).exists()) return CoverAsset.file(known);
+        _coverPaths.remove(key);
+      }
     }
     final epoch = access?.profileEpoch;
     final result = await _call({
@@ -1112,9 +1334,24 @@ class NativeRepository extends AppRepository {
       'drama': drama.toJson(),
       'force': force,
     });
+    if (result['bytes'] case final String encoded when encoded.isNotEmpty) {
+      return CoverAsset.memory(
+        _rememberMemoryCover(key, base64Decode(encoded)),
+      );
+    }
+    if (result['memory'] == true && result['heic'] == true) {
+      final bytes = await _coverDecoder.convertToBytes(
+        () => _call({'action': 'prepareCover', 'drama': drama.toJson()}),
+      );
+      _authorize(drama.source);
+      if (epoch != access?.profileEpoch) throw AppFailure(tr('用户已切换，请重新操作'));
+      return CoverAsset.memory(_rememberMemoryCover(key, bytes));
+    }
     final file = result['path'] as String? ?? '';
     if (file.isEmpty) throw AppFailure(tr('海报暂不可用'));
-    if (result['heic'] != true) return _rememberCover(key, file);
+    if (result['heic'] != true) {
+      return CoverAsset.file(_rememberCover(key, file));
+    }
     final converted = await _coverDecoder.convert(
       file,
       () => _call({'action': 'prepareCover', 'drama': drama.toJson()}),
@@ -1122,7 +1359,7 @@ class NativeRepository extends AppRepository {
     );
     _authorize(drama.source);
     if (epoch != access?.profileEpoch) throw AppFailure(tr('用户已切换，请重新操作'));
-    return _rememberCover(key, converted);
+    return CoverAsset.file(_rememberCover(key, converted));
   }
 
   String _rememberCover(String key, String path) {
@@ -1130,6 +1367,15 @@ class NativeRepository extends AppRepository {
     _coverPaths[key] = path;
     if (_coverPaths.length > 2000) _coverPaths.remove(_coverPaths.keys.first);
     return path;
+  }
+
+  Uint8List _rememberMemoryCover(String key, Uint8List bytes) {
+    _memoryCovers.remove(key);
+    _memoryCovers[key] = bytes;
+    if (_memoryCovers.length > 200) {
+      _memoryCovers.remove(_memoryCovers.keys.first);
+    }
+    return bytes;
   }
 
   @override
@@ -1230,6 +1476,7 @@ class NativeRepository extends AppRepository {
           .map((episode) => {'chapter': episode.raw, 'index': episode.number})
           .toList(),
     });
+    notifyDownloadsChanged();
     return intValue(result['added']);
   }
 
@@ -1252,6 +1499,7 @@ class NativeRepository extends AppRepository {
           .map((episode) => {'chapter': episode.raw, 'index': episode.number})
           .toList(),
     });
+    notifyDownloadsChanged();
     return intValue(result['added']);
   }
 
@@ -1271,13 +1519,15 @@ class NativeRepository extends AppRepository {
     }
     if (command == 'resume') await BackgroundDownloads.ensureStarted();
     if (epoch != access?.profileEpoch) throw AppFailure(tr('用户已切换，请重新操作'));
-    return DownloadBatchResult.fromJson(
+    final result = DownloadBatchResult.fromJson(
       await _call({
         'action': 'controlDownloadBatch',
         'command': command,
         'jobIds': ids,
       }),
     );
+    notifyDownloadsChanged();
+    return result;
   }
 
   @override
@@ -1289,14 +1539,20 @@ class NativeRepository extends AppRepository {
     if (access != null && !access!.profile.admin) {
       final visible = await downloads();
       if (command == 'pauseAll' || command == 'resumeAll') {
-        for (final job in visible.where(
-          (job) => command == 'pauseAll' ? job.active : job.resumable,
-        )) {
-          await _call({
-            'action': 'controlDownloads',
-            'command': command == 'pauseAll' ? 'pause' : 'resume',
-            'jobId': job.id,
-          });
+        var changed = false;
+        try {
+          for (final job in visible.where(
+            (job) => command == 'pauseAll' ? job.active : job.resumable,
+          )) {
+            await _call({
+              'action': 'controlDownloads',
+              'command': command == 'pauseAll' ? 'pause' : 'resume',
+              'jobId': job.id,
+            });
+            changed = true;
+          }
+        } finally {
+          if (changed) notifyDownloadsChanged();
         }
         return;
       }
@@ -1309,6 +1565,7 @@ class NativeRepository extends AppRepository {
       'command': command,
       'jobId': id,
     });
+    notifyDownloadsChanged();
   }
 
   @override
@@ -1333,6 +1590,7 @@ class NativeRepository extends AppRepository {
       'command': result,
       if (durationMs > 0) 'durationMs': durationMs,
     });
+    notifyDownloadsChanged();
   }
 
   @override
@@ -1342,6 +1600,7 @@ class NativeRepository extends AppRepository {
       'jobId': id,
       if (durationMs > 0) 'durationMs': durationMs,
     });
+    notifyDownloadsChanged();
     return intValue(result['count']);
   }
 

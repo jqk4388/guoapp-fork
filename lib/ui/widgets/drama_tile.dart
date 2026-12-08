@@ -8,6 +8,7 @@ import '../theme/motion.dart';
 import 'cover_image.dart';
 import 'focus_ring.dart';
 import 'motion/motion_widgets.dart';
+import 'translated_text.dart';
 
 const _coverRadius = 12.0;
 
@@ -189,9 +190,40 @@ class DramaTile extends StatelessWidget {
     autofocus: autofocus,
     caption: [
       const SizedBox(height: 9),
-      _line(context, drama.title, titleStyle(context, watched: watched), 2),
-      const SizedBox(height: 4),
-      _line(context, subtitle ?? drama.category, subtitleStyle(context), 1),
+      if (subtitle case final subtitle?) ...[
+        _line(context, drama.title, titleStyle(context, watched: watched), 2),
+        const SizedBox(height: 4),
+        _line(context, subtitle, subtitleStyle(context), 1),
+      ] else
+        TranslatedText(
+          drama.title,
+          builder: (translation) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _line(
+                context,
+                drama.title,
+                titleStyle(context, watched: watched),
+                1,
+              ),
+              const SizedBox(height: 4),
+              _line(context, translation, subtitleStyle(context), 2),
+            ],
+          ),
+          placeholder: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _line(
+                context,
+                drama.title,
+                titleStyle(context, watched: watched),
+                2,
+              ),
+              const SizedBox(height: 4),
+              _line(context, drama.category, subtitleStyle(context), 1),
+            ],
+          ),
+        ),
     ],
   );
 }
@@ -209,12 +241,14 @@ class ProgressPoster extends StatelessWidget {
     this.width = 100,
     this.selected,
     this.badge,
+    this.cornerBadge,
   });
   final Drama drama;
   final double? progress;
   final String caption;
   final String? tag;
   final String? badge;
+  final (String, String)? cornerBadge;
   final VoidCallback onTap;
   final VoidCallback? onMore;
   final FocusNode? focusNode;
@@ -304,6 +338,57 @@ class ProgressPoster extends StatelessWidget {
                   ),
                 ),
               ),
+            if (cornerBadge case (final line1, final line2))
+              Positioned(
+                right: television ? 8 : 6,
+                bottom: progress != null ? (television ? 16 : 8) : 6,
+                child: IgnorePointer(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: (width - 16).clamp(0.0, double.infinity),
+                    ),
+                    child: Container(
+                      key: const ValueKey('poster-corner-badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.68),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            line1,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: television ? 11.5 : 10.5,
+                              fontWeight: FontWeight.w600,
+                              height: 1.25,
+                            ),
+                          ),
+                          Text(
+                            line2,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.85),
+                              fontSize: television ? 10.5 : 9.5,
+                              fontWeight: FontWeight.w500,
+                              height: 1.25,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             if (progress case final progress?)
               Positioned(
                 left: television ? 8 : _coverRadius,
@@ -367,7 +452,13 @@ class ProgressPoster extends StatelessWidget {
             ],
           ],
         ),
-        label: [drama.title, ?tag, ?badge, caption].join(tr('，')),
+        label: [
+          drama.title,
+          ?tag,
+          ?badge,
+          if (cornerBadge case (final line1, final line2)) ...[line1, line2],
+          caption,
+        ].join(tr('，')),
         checked: selected,
         onTap: onTap,
         onMore: onMore,

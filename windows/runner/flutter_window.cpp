@@ -2,6 +2,7 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
@@ -9,9 +10,11 @@
 #include <string>
 #include <flutter/standard_method_codec.h>
 
+#include "app_branding.h"
 #include "flutter/generated_plugin_registrant.h"
 
 #include "mini_edge_snap.h"
+#include "resource.h"
 
 namespace {
 
@@ -19,6 +22,35 @@ constexpr double kMiniExtent = 480;
 constexpr double kMiniMinExtent = 200;
 constexpr double kMiniMargin = 24;
 constexpr int kBossKeyId = 1;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kTrayCallbackMessage = WM_APP + 0x48;
+constexpr UINT kTrayMenuPassthrough = 1;
+constexpr UINT kTrayMenuExitMini = 2;
+constexpr UINT_PTR kResizeRecoveryTimerId = 0x5253;
+constexpr UINT kResizeRecoveryDelayMs = 250;
+constexpr std::chrono::milliseconds kResizeTimeoutHint{95};
+constexpr std::chrono::milliseconds kResizeRaceWindow{2000};
+constexpr int kMaxResizeRecoveryAttempts = 3;
+
+std::wstring Utf16FromUtf8(const std::string& text) {
+  if (text.empty()) return {};
+  const int length = MultiByteToWideChar(
+      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+  if (length <= 0) return {};
+  std::wstring result(length, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                      result.data(), length);
+  return result;
+}
+
+std::optional<std::string> StringArgument(const flutter::EncodableMap& args,
+                                          const char* key) {
+  const auto found = args.find(flutter::EncodableValue(key));
+  if (found == args.end()) return std::nullopt;
+  const auto* value = std::get_if<std::string>(&found->second);
+  if (!value || value->empty()) return std::nullopt;
+  return *value;
+}
 
 std::optional<int> IntArgument(const flutter::EncodableMap& args,
                                const char* key) {
@@ -74,6 +106,25 @@ LRESULT CALLBACK DeclineAccessibilityQueries(HWND window, UINT message,
 }
 
 }  // namespace
+
+class FlutterWindow::ChildResizeDeferScope {
+ public:
+  explicit ChildResizeDeferScope(FlutterWindow* window) : window_(window) {
+    ++window_->child_resize_defer_depth_;
+  }
+  ~ChildResizeDeferScope() {
+    if (--window_->child_resize_defer_depth_ == 0 &&
+        window_->deferred_child_resize_) {
+      window_->deferred_child_resize_ = false;
+      window_->SyncChildSize();
+    }
+  }
+  ChildResizeDeferScope(const ChildResizeDeferScope&) = delete;
+  ChildResizeDeferScope& operator=(const ChildResizeDeferScope&) = delete;
+
+ private:
+  FlutterWindow* window_;
+};
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -189,6 +240,7 @@ bool FlutterWindow::OnCreate() {
       FAILED(taskbar_->HrInit())) {
     taskbar_.Reset();
   }
+  taskbar_created_message_ = RegisterWindowMessageW(L"TaskbarCreated");
   edge_snap_.Init(GetHandle(), [this](bool hidden) {
     if (device_channel_) {
       device_channel_->InvokeMethod(
@@ -223,6 +275,7 @@ void FlutterWindow::SetFullScreen(bool enabled) {
                         &monitor)) {
       return;
     }
+    ChildResizeDeferScope defer(this);
     placement_before_fullscreen_.length = sizeof(WINDOWPLACEMENT);
     GetWindowPlacement(window, &placement_before_fullscreen_);
     SetWindowLong(window, GWL_STYLE,
@@ -232,7 +285,11 @@ void FlutterWindow::SetFullScreen(bool enabled) {
     SetWindowPos(window, nullptr, target.left, target.top,
                  target.right - target.left, target.bottom - target.top,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (taskbar_) {
+      taskbar_->MarkFullscreenWindow(window, TRUE);
+    }
   } else {
+    ChildResizeDeferScope defer(this);
     fullscreen_ = false;
     SetWindowPos(window, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
@@ -244,9 +301,108 @@ void FlutterWindow::SetFullScreen(bool enabled) {
     transitions_disabled = FALSE;
     DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED,
                           &transitions_disabled, sizeof(transitions_disabled));
+    if (taskbar_) {
+      taskbar_->MarkFullscreenWindow(window, FALSE);
+    }
   }
-  if (taskbar_) {
-    taskbar_->MarkFullscreenWindow(window, enabled);
+}
+
+bool FlutterWindow::ResizeChildView(int left, int top, int width, int height) {
+  if (!flutter_controller_ || !flutter_controller_->view()) {
+    return false;
+  }
+  HWND child = flutter_controller_->view()->GetNativeWindow();
+  if (!child) {
+    return false;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  MoveWindow(child, left, top, width, height, TRUE);
+  return std::chrono::steady_clock::now() - started >= kResizeTimeoutHint;
+}
+
+void FlutterWindow::SyncChildSize() {
+  RECT rect = GetClientArea();
+  const int width = rect.right - rect.left;
+  const int height = rect.bottom - rect.top;
+  HWND window = GetHandle();
+  if (width <= 0 || height <= 0 || !window || IsIconic(window)) {
+    ResizeChildView(rect.left, rect.top, width, height);
+    CancelResizeRecovery();
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const bool had_recent_timeout =
+      has_resize_timeout_ && now - last_resize_timeout_ <= kResizeRaceWindow;
+  const bool timed_out = ResizeChildView(rect.left, rect.top, width, height);
+  if (timed_out) {
+    has_resize_timeout_ = true;
+    last_resize_timeout_ = std::chrono::steady_clock::now();
+  }
+  if (had_recent_timeout || resize_recovery_pending_) {
+    if (had_recent_timeout && !resize_recovery_pending_) {
+      resize_recovery_attempts_ = 0;
+    }
+    ScheduleResizeRecovery();
+  }
+}
+
+void FlutterWindow::ScheduleResizeRecovery() {
+  HWND window = GetHandle();
+  if (!window) return;
+  resize_recovery_pending_ = true;
+  if (in_size_move_) return;
+  SetTimer(window, kResizeRecoveryTimerId, kResizeRecoveryDelayMs, nullptr);
+}
+
+void FlutterWindow::CancelResizeRecovery() {
+  if (HWND window = GetHandle()) {
+    KillTimer(window, kResizeRecoveryTimerId);
+  }
+  has_resize_timeout_ = false;
+  resize_recovery_pending_ = false;
+  resize_recovery_attempts_ = 0;
+}
+
+void FlutterWindow::RecoverStaleSurface() {
+  HWND window = GetHandle();
+  if (!window) return;
+  KillTimer(window, kResizeRecoveryTimerId);
+  if (!resize_recovery_pending_ || child_resize_defer_depth_ > 0 ||
+      in_size_move_ || IsIconic(window)) {
+    return;
+  }
+  RECT rect = GetClientArea();
+  const int width = rect.right - rect.left;
+  const int height = rect.bottom - rect.top;
+  if (width <= 0 || height <= 0 || !flutter_controller_ ||
+      !flutter_controller_->view()) {
+    CancelResizeRecovery();
+    return;
+  }
+  HWND child = flutter_controller_->view()->GetNativeWindow();
+  if (!child) {
+    CancelResizeRecovery();
+    return;
+  }
+  RECT child_rect{};
+  GetClientRect(child, &child_rect);
+  const int current_height = child_rect.bottom - child_rect.top;
+  const int nudge_height =
+      current_height == height + 1 ? height + 2 : height + 1;
+  const bool nudge_timed_out =
+      ResizeChildView(rect.left, rect.top, width, nudge_height);
+  RECT latest = GetClientArea();
+  const bool restore_timed_out = ResizeChildView(
+      latest.left, latest.top, latest.right - latest.left,
+      latest.bottom - latest.top);
+  if (!nudge_timed_out && !restore_timed_out) {
+    CancelResizeRecovery();
+    return;
+  }
+  if (++resize_recovery_attempts_ < kMaxResizeRecoveryAttempts) {
+    ScheduleResizeRecovery();
+  } else {
+    CancelResizeRecovery();
   }
 }
 
@@ -256,6 +412,14 @@ void FlutterWindow::EnterMiniWindow(double aspect,
   const double scale = WindowScale(window);
   mini_aspect_ = aspect;
   edge_snap_.SetScale(scale);
+  if (const auto label = StringArgument(args, "passthroughLabel")) {
+    const std::wstring wide = Utf16FromUtf8(*label);
+    if (!wide.empty()) tray_passthrough_label_ = wide;
+  }
+  if (const auto label = StringArgument(args, "exitLabel")) {
+    const std::wstring wide = Utf16FromUtf8(*label);
+    if (!wide.empty()) tray_exit_label_ = wide;
+  }
   if (mini_) {
     edge_snap_.Reset();
     RECT frame;
@@ -266,50 +430,62 @@ void FlutterWindow::EnterMiniWindow(double aspect,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     return;
   }
-  fullscreen_before_mini_ = fullscreen_;
-  if (fullscreen_) {
-    SetFullScreen(false);
+  {
+    ChildResizeDeferScope defer(this);
+    fullscreen_before_mini_ = fullscreen_;
+    if (fullscreen_) {
+      SetFullScreen(false);
+    }
+    placement_before_mini_.length = sizeof(WINDOWPLACEMENT);
+    GetWindowPlacement(window, &placement_before_mini_);
+    if (IsZoomed(window)) {
+      ShowWindow(window, SW_RESTORE);
+    }
+    const auto left = IntArgument(args, "left");
+    const auto top = IntArgument(args, "top");
+    const auto extent = IntArgument(args, "extent");
+    RECT target{};
+    bool placed = false;
+    if (left && top && extent && *extent >= kMiniMinExtent * scale) {
+      const SIZE size = MiniSize(aspect, *extent);
+      target = {*left, *top, *left + size.cx, *top + size.cy};
+      placed = MonitorFromRect(&target, MONITOR_DEFAULTTONULL) != nullptr;
+    }
+    if (!placed) {
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      GetMonitorInfo(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+                     &monitor);
+      const SIZE size = MiniSize(aspect, kMiniExtent * scale);
+      const LONG margin = std::lround(kMiniMargin * scale);
+      target.right = monitor.rcWork.right - margin;
+      target.bottom = monitor.rcWork.bottom - margin;
+      target.left = target.right - size.cx;
+      target.top = target.bottom - size.cy;
+    }
+    style_before_mini_ = GetWindowLong(window, GWL_STYLE);
+    SetWindowLong(window, GWL_STYLE, style_before_mini_ & ~WS_CAPTION);
+    mini_ = true;
+    edge_snap_.Reset();
+    const auto on_top_arg = args.find(flutter::EncodableValue("alwaysOnTop"));
+    const bool* on_top_value = on_top_arg == args.end()
+                                   ? nullptr
+                                   : std::get_if<bool>(&on_top_arg->second);
+    mini_always_on_top_ = !on_top_value || *on_top_value;
+    SetWindowPos(window, mini_always_on_top_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 target.left, target.top, target.right - target.left,
+                 target.bottom - target.top, SWP_FRAMECHANGED);
   }
-  placement_before_mini_.length = sizeof(WINDOWPLACEMENT);
-  GetWindowPlacement(window, &placement_before_mini_);
-  if (IsZoomed(window)) {
-    ShowWindow(window, SW_RESTORE);
-  }
-  const auto left = IntArgument(args, "left");
-  const auto top = IntArgument(args, "top");
-  const auto extent = IntArgument(args, "extent");
-  RECT target{};
-  bool placed = false;
-  if (left && top && extent && *extent >= kMiniMinExtent * scale) {
-    const SIZE size = MiniSize(aspect, *extent);
-    target = {*left, *top, *left + size.cx, *top + size.cy};
-    placed = MonitorFromRect(&target, MONITOR_DEFAULTTONULL) != nullptr;
-  }
-  if (!placed) {
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof(monitor);
-    GetMonitorInfo(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
-                   &monitor);
-    const SIZE size = MiniSize(aspect, kMiniExtent * scale);
-    const LONG margin = std::lround(kMiniMargin * scale);
-    target.right = monitor.rcWork.right - margin;
-    target.bottom = monitor.rcWork.bottom - margin;
-    target.left = target.right - size.cx;
-    target.top = target.bottom - size.cy;
-  }
-  style_before_mini_ = GetWindowLong(window, GWL_STYLE);
-  SetWindowLong(window, GWL_STYLE, style_before_mini_ & ~WS_CAPTION);
-  mini_ = true;
-  edge_snap_.Reset();
-  const auto on_top_arg = args.find(flutter::EncodableValue("alwaysOnTop"));
-  const bool* on_top_value = on_top_arg == args.end()
-                                 ? nullptr
-                                 : std::get_if<bool>(&on_top_arg->second);
-  const bool always_on_top = !on_top_value || *on_top_value;
-  SetWindowPos(window, always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
-               target.left, target.top, target.right - target.left,
-               target.bottom - target.top, SWP_FRAMECHANGED);
   edge_snap_.SetMiniActive(true);
+  std::wstring hint_title;
+  std::wstring hint_body;
+  if (const auto title = StringArgument(args, "trayHintTitle")) {
+    hint_title = Utf16FromUtf8(*title);
+  }
+  if (const auto body = StringArgument(args, "trayHintBody")) {
+    hint_body = Utf16FromUtf8(*body);
+  }
+  AddTrayIcon(hint_title, hint_body);
 }
 
 flutter::EncodableValue FlutterWindow::ExitMiniWindow() {
@@ -317,18 +493,24 @@ flutter::EncodableValue FlutterWindow::ExitMiniWindow() {
     return flutter::EncodableValue();
   }
   HWND window = GetHandle();
+  SetMiniPassthrough(false);
+  RemoveTrayIcon();
   edge_snap_.SetMiniActive(false);
   edge_snap_.Reset();
   RECT frame;
   GetWindowRect(window, &frame);
-  mini_ = false;
-  SetWindowLong(window, GWL_STYLE, style_before_mini_);
-  SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-  SetWindowPlacement(window, &placement_before_mini_);
-  if (fullscreen_before_mini_) {
-    SetFullScreen(true);
+  {
+    ChildResizeDeferScope defer(this);
+    mini_ = false;
+    SetWindowLong(window, GWL_STYLE, style_before_mini_);
+    SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    SetWindowPlacement(window, &placement_before_mini_);
+    if (fullscreen_before_mini_) {
+      SetFullScreen(true);
+    }
   }
+  SetForegroundWindow(window);
   flutter::EncodableMap values;
   values[flutter::EncodableValue("left")] =
       flutter::EncodableValue(static_cast<int32_t>(frame.left));
@@ -338,6 +520,132 @@ flutter::EncodableValue FlutterWindow::ExitMiniWindow() {
       static_cast<int32_t>(std::max(frame.right - frame.left,
                                     frame.bottom - frame.top)));
   return flutter::EncodableValue(values);
+}
+
+void FlutterWindow::SetMiniPassthrough(bool enabled) {
+  if (enabled == mini_passthrough_) return;
+  if (enabled && !mini_) return;
+  HWND window = GetHandle();
+  mini_passthrough_ = enabled;
+  LONG ex_style = GetWindowLong(window, GWL_EXSTYLE);
+  if (enabled) {
+    edge_snap_.SetMiniActive(false);
+    mini_had_layered_ = (ex_style & WS_EX_LAYERED) != 0;
+    SetWindowLong(window, GWL_EXSTYLE,
+                  ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    if (!mini_had_layered_) {
+      SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+    }
+    SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (taskbar_) {
+      taskbar_->DeleteTab(window);
+      mini_taskbar_hidden_ = true;
+    }
+  } else {
+    ex_style &= ~WS_EX_TRANSPARENT;
+    if (!mini_had_layered_) {
+      ex_style &= ~WS_EX_LAYERED;
+    }
+    mini_had_layered_ = false;
+    SetWindowLong(window, GWL_EXSTYLE, ex_style);
+    if (mini_taskbar_hidden_ && taskbar_) {
+      taskbar_->AddTab(window);
+    }
+    mini_taskbar_hidden_ = false;
+    if (mini_) {
+      SetWindowPos(window,
+                   mini_always_on_top_ ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0,
+                   0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+      edge_snap_.SetMiniActive(true);
+    }
+  }
+  if (device_channel_) {
+    device_channel_->InvokeMethod(
+        "miniPassthroughChanged",
+        std::make_unique<flutter::EncodableValue>(enabled));
+  }
+}
+
+void FlutterWindow::AddTrayIcon(const std::wstring& hint_title,
+                                const std::wstring& hint_body) {
+  if (tray_added_) return;
+  HWND window = GetHandle();
+  HICON icon = static_cast<HICON>(LoadImageW(
+      GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+      LR_DEFAULTCOLOR | LR_SHARED));
+  if (!icon) {
+    icon = LoadIconW(nullptr, IDI_APPLICATION);
+  }
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = window;
+  data.uID = kTrayIconId;
+  data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  data.uCallbackMessage = kTrayCallbackMessage;
+  data.hIcon = icon;
+  wcsncpy_s(data.szTip, APP_WINDOW_TITLE, _TRUNCATE);
+  if (!hint_body.empty()) {
+    HICON balloon_icon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+        LR_DEFAULTCOLOR | LR_SHARED));
+    data.uFlags |= NIF_INFO;
+    data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+    data.hBalloonIcon = balloon_icon ? balloon_icon : icon;
+    wcsncpy_s(data.szInfoTitle,
+              hint_title.empty() ? APP_WINDOW_TITLE : hint_title.c_str(),
+              _TRUNCATE);
+    wcsncpy_s(data.szInfo, hint_body.c_str(), _TRUNCATE);
+  }
+  tray_added_ = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_added_) return;
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = GetHandle();
+  data.uID = kTrayIconId;
+  Shell_NotifyIconW(NIM_DELETE, &data);
+  tray_added_ = false;
+}
+
+void FlutterWindow::ShowTrayMenu() {
+  if (!mini_ || tray_menu_open_) return;
+  tray_menu_open_ = true;
+  HMENU menu = CreatePopupMenu();
+  if (!menu) {
+    tray_menu_open_ = false;
+    return;
+  }
+  AppendMenuW(menu,
+              MF_STRING | (mini_passthrough_ ? MF_CHECKED : MF_UNCHECKED),
+              kTrayMenuPassthrough, tray_passthrough_label_.c_str());
+  AppendMenuW(menu, MF_STRING, kTrayMenuExitMini, tray_exit_label_.c_str());
+  POINT cursor{};
+  GetCursorPos(&cursor);
+  HWND window = GetHandle();
+  SetForegroundWindow(window);
+  const UINT flags = TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY |
+                     (GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0
+                          ? TPM_RIGHTALIGN
+                          : TPM_LEFTALIGN);
+  const UINT command =
+      TrackPopupMenu(menu, flags, cursor.x, cursor.y, 0, window, nullptr);
+  PostMessage(window, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+  tray_menu_open_ = false;
+  if (!mini_) return;
+  if (command == kTrayMenuPassthrough) {
+    SetMiniPassthrough(!mini_passthrough_);
+  } else if (command == kTrayMenuExitMini) {
+    if (device_channel_) {
+      device_channel_->InvokeMethod("miniWindowExitRequested", nullptr);
+    }
+  }
 }
 
 flutter::EncodableValue FlutterWindow::WindowFrame() {
@@ -397,12 +705,15 @@ bool FlutterWindow::SetWindowFrame(const flutter::EncodableMap& args) {
     return true;
   }
   restore_maximized_ = BoolArgument(args, "maximized");
-  for (int pass = 0; pass < 2; ++pass) {
-    SetWindowPos(window, nullptr, *left, *top, *width, *height,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-  }
-  if (restore_maximized_ && IsWindowVisible(window)) {
-    ShowWindow(window, SW_SHOWMAXIMIZED);
+  {
+    ChildResizeDeferScope defer(this);
+    for (int pass = 0; pass < 2; ++pass) {
+      SetWindowPos(window, nullptr, *left, *top, *width, *height,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (restore_maximized_ && IsWindowVisible(window)) {
+      ShowWindow(window, SW_SHOWMAXIMIZED);
+    }
   }
   return true;
 }
@@ -428,11 +739,23 @@ void FlutterWindow::ToggleHidden() {
   HWND window = GetHandle();
   if (IsWindowVisible(window)) {
     if (device_channel_) device_channel_->InvokeMethod("bossKeyHidden", nullptr);
+    RemoveTrayIcon();
     ShowWindow(window, SW_HIDE);
+    return;
+  }
+  if (mini_ && mini_passthrough_) {
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (mini_taskbar_hidden_ && taskbar_) {
+      taskbar_->DeleteTab(window);
+    }
+    AddTrayIcon();
     return;
   }
   ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(window);
+  if (mini_) {
+    AddTrayIcon();
+  }
 }
 
 void FlutterWindow::KeepMiniAspect(WPARAM edge, RECT* frame) {
@@ -465,7 +788,9 @@ void FlutterWindow::OnDestroy() {
   HMODULE ffmpeg_runtime = nullptr;
   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"libffmpegkit.dll",
                      &ffmpeg_runtime);
+  CancelResizeRecovery();
   UnregisterHotKey(GetHandle(), kBossKeyId);
+  RemoveTrayIcon();
   media_controls_.reset();
   device_channel_.reset();
   taskbar_.Reset();
@@ -481,12 +806,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (message == WM_ENTERSIZEMOVE) {
+    in_size_move_ = true;
+    KillTimer(hwnd, kResizeRecoveryTimerId);
     edge_snap_.SetDragActive(true);
   } else if (message == WM_MOVING) {
     edge_snap_.OnMoving(reinterpret_cast<RECT*>(lparam));
   } else if (message == WM_EXITSIZEMOVE) {
+    in_size_move_ = false;
     edge_snap_.SetScale(WindowScale(hwnd));
     edge_snap_.OnDragFinished();
+    if (resize_recovery_pending_) {
+      ScheduleResizeRecovery();
+    }
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.
@@ -499,7 +830,24 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
+    if (mini_ && IsWindowVisible(hwnd)) {
+      tray_added_ = false;
+      AddTrayIcon();
+      if (mini_taskbar_hidden_ && taskbar_) {
+        taskbar_->DeleteTab(hwnd);
+      }
+    }
+    return 0;
+  }
+
   switch (message) {
+    case kTrayCallbackMessage:
+      if (lparam == WM_LBUTTONUP || lparam == WM_RBUTTONUP) {
+        ShowTrayMenu();
+        return 0;
+      }
+      break;
     case WM_NCCALCSIZE:
       if ((fullscreen_ || mini_) && wparam) {
         return 0;
@@ -510,6 +858,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         return DefWindowProc(hwnd, message, wparam, -1);
       }
       break;
+    case WM_SIZE:
+      if (child_resize_defer_depth_ > 0) {
+        deferred_child_resize_ = true;
+      } else {
+        SyncChildSize();
+      }
+      return 0;
     case WM_SIZING:
       if (mini_) {
         KeepMiniAspect(wparam, reinterpret_cast<RECT*>(lparam));
@@ -532,6 +887,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_TIMER:
       if (wparam == mini_edge_snap::kTimerId) {
         edge_snap_.OnTimerTick();
+        return 0;
+      }
+      if (wparam == kResizeRecoveryTimerId) {
+        RecoverStaleSurface();
         return 0;
       }
       break;

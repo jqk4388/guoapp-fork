@@ -21,7 +21,12 @@ func (engine *nativeEngine) sourceDevices(ctx context.Context, source string, re
 	if register {
 		engine.mu.Lock()
 		engine.commitProviderStateLocked(source)
-		err := engine.writeCatalogDiskLocked()
+		var err error
+		if engine.downloader.isIncognito(source) {
+			engine.markIncognitoSourceLocked(source)
+		} else {
+			err = engine.writeCatalogDiskLocked()
+		}
 		engine.mu.Unlock()
 		if err != nil {
 			return nil, err
@@ -39,5 +44,11 @@ func (engine *nativeEngine) sourceAccount(ctx context.Context, source, command s
 	if !ok {
 		return nil, errNativeBuildSource
 	}
-	return account.Account(ctx, command, payload)
+	result, err := account.Account(ctx, command, payload)
+	if err != nil && command == "" {
+		if fallback, fallbackErr := account.Account(ctx, "status", payload); fallbackErr == nil {
+			return fallback, nil
+		}
+	}
+	return result, err
 }

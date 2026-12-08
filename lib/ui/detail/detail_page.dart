@@ -12,6 +12,7 @@ import '../../local_store.dart';
 import '../../models.dart';
 import '../app_scope.dart';
 import '../downloads/download_picker_page.dart';
+import '../player/docked_playback_bar.dart';
 import '../player/playback_handle.dart';
 import '../player/playback_page.dart';
 import '../shell/app_shell.dart';
@@ -24,6 +25,7 @@ import '../theme/motion.dart';
 import '../widgets/motion/motion_widgets.dart';
 import '../widgets/pull_refresh.dart';
 import '../widgets/status_view.dart';
+import '../widgets/translated_text.dart';
 import 'season_strip.dart';
 import 'television_detail.dart';
 
@@ -337,7 +339,12 @@ class _DetailPageState extends State<DetailPage> {
         _watching ||
         !mounted ||
         !_ready ||
-        !details.allowed) {
+        !details.allowed ||
+        (AppScope.of(context).backgroundPlayback?.matchesDrama(
+              details.drama.id,
+              episodeCount: details.episodes.length,
+            ) ??
+            false)) {
       return;
     }
     final index = details.resumeIndex;
@@ -375,10 +382,31 @@ class _DetailPageState extends State<DetailPage> {
     }
     if (!mounted || !details.allowed) return false;
     final position = _startAt(index, resume: resume);
-    final handle = _handle ?? _open(index, position: position);
-    _handle = null;
-    handle.session.syncSeasons(details.seasons);
-    handle.session.start(index, position: position);
+    final background = AppScope.of(context).backgroundPlayback;
+    final docked = background?.takeMatching(
+      details.drama.id,
+      episodeCount: details.episodes.length,
+      index: index,
+      episodeNumber: episode.number,
+    );
+    final PlaybackHandle handle;
+    if (docked != null) {
+      _handle?.dispose();
+      _handle = null;
+      handle = docked;
+      handle.session.syncSeasons(details.seasons);
+      if (index != handle.session.index || !resume) {
+        handle.session.start(index, position: position);
+      } else if (handle.session.paused) {
+        handle.session.setPlaying(true);
+      }
+    } else {
+      background?.stop();
+      handle = _handle ?? _open(index, position: position);
+      _handle = null;
+      handle.session.syncSeasons(details.seasons);
+      handle.session.start(index, position: position);
+    }
     _watching = true;
     _watched = handle;
     final route = MaterialPageRoute<void>(
@@ -645,51 +673,57 @@ class _DetailPageState extends State<DetailPage> {
           ],
         ),
       ),
-      bottomNavigationBar: Material(
-        color: Theme.of(context).colorScheme.surfaceContainerLow,
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  spacing: 12,
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DockedPlaybackBar(store: widget.store),
+          Material(
+            color: Theme.of(context).colorScheme.surfaceContainerLow,
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (_canDownload)
-                      FocusRing(
-                        radius: m.button / 2,
-                        child: IconButton.filledTonal(
-                          tooltip: tr('下载选集'),
-                          onPressed: _ready ? _download : null,
-                          style: IconButton.styleFrom(
-                            minimumSize: Size.square(m.button),
+                    Row(
+                      spacing: 12,
+                      children: [
+                        if (_canDownload)
+                          FocusRing(
+                            radius: m.button / 2,
+                            child: IconButton.filledTonal(
+                              tooltip: tr('下载选集'),
+                              onPressed: _ready ? _download : null,
+                              style: IconButton.styleFrom(
+                                minimumSize: Size.square(m.button),
+                              ),
+                              icon: const Icon(Icons.download_rounded),
+                            ),
                           ),
-                          icon: const Icon(Icons.download_rounded),
+                        Expanded(child: _playButton(details, m)),
+                      ],
+                    ),
+                    if (details.drama.sourceUrl.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: SizedBox(
+                          width: double.infinity,
+                          height: m.button - 6,
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('detail-copy-link'),
+                            onPressed: () => _copyLink(details),
+                            icon: const Icon(Icons.link_rounded, size: 18),
+                            label: Text(tr('复制链接')),
+                          ),
                         ),
                       ),
-                    Expanded(child: _playButton(details, m)),
                   ],
                 ),
-                if (details.drama.sourceUrl.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: SizedBox(
-                      width: double.infinity,
-                      height: m.button - 6,
-                      child: OutlinedButton.icon(
-                        key: const ValueKey('detail-copy-link'),
-                        onPressed: () => _copyLink(details),
-                        icon: const Icon(Icons.link_rounded, size: 18),
-                        label: Text(tr('复制链接')),
-                      ),
-                    ),
-                  ),
-              ],
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -985,6 +1019,7 @@ class _DetailPageState extends State<DetailPage> {
             height: 1.3,
           ),
         ),
+        TranslatedText(drama.title, maxLines: 3, style: sub(m.meta)),
         Text(meta.join(' · '), style: sub(m.meta)),
         if (drama.score.isNotEmpty)
           Text(tr('评分 {0}', [drama.score]), style: sub(m.meta)),
@@ -1079,7 +1114,14 @@ class _DetailPageState extends State<DetailPage> {
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-              child: Text(tag, style: TextStyle(fontSize: m.tag)),
+              child: TranslatedText(
+                tag,
+                builder: (translation) => Text(
+                  '$tag · $translation',
+                  style: TextStyle(fontSize: m.tag),
+                ),
+                placeholder: Text(tag, style: TextStyle(fontSize: m.tag)),
+              ),
             ),
           ),
       ],
@@ -1093,42 +1135,69 @@ class _DetailPageState extends State<DetailPage> {
       height: m.bodyHeight,
       color: colors.onSurfaceVariant,
     );
+    final translationStyle = style.copyWith(fontStyle: FontStyle.italic);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final overflows = _exceeds(
-          drama.description,
-          style,
-          3,
-          constraints.maxWidth,
-        );
-        final label = Text(_expanded ? tr('收起简介') : tr('展开简介'));
-        void toggle() => setState(() => _expanded = !_expanded);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            AnimatedSize(
-              duration: Motion.of(context, Motion.long),
-              curve: Motion.standard,
-              alignment: Alignment.topCenter,
-              child: Text(
-                drama.description,
-                maxLines: _expanded ? null : 3,
-                overflow: _expanded ? null : TextOverflow.ellipsis,
-                style: style,
-              ),
-            ),
-            if (overflows)
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  onPressed: toggle,
-                  child: FadeSwitcher(
-                    duration: Motion.short,
-                    child: KeyedSubtree(key: ValueKey(_expanded), child: label),
-                  ),
+        Widget build(String? translation) {
+          final overflows =
+              _exceeds(drama.description, style, 3, constraints.maxWidth) ||
+              (translation != null &&
+                  _exceeds(
+                    translation,
+                    translationStyle,
+                    3,
+                    constraints.maxWidth,
+                  ));
+          final label = Text(_expanded ? tr('收起简介') : tr('展开简介'));
+          void toggle() => setState(() => _expanded = !_expanded);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              AnimatedSize(
+                duration: Motion.of(context, Motion.long),
+                curve: Motion.standard,
+                alignment: Alignment.topCenter,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      drama.description,
+                      maxLines: _expanded ? null : 3,
+                      overflow: _expanded ? null : TextOverflow.ellipsis,
+                      style: style,
+                    ),
+                    if (translation != null)
+                      Text(
+                        translation,
+                        maxLines: _expanded ? null : 3,
+                        overflow: _expanded ? null : TextOverflow.ellipsis,
+                        style: translationStyle,
+                      ),
+                  ],
                 ),
               ),
-          ],
+              if (overflows)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: toggle,
+                    child: FadeSwitcher(
+                      duration: Motion.short,
+                      child: KeyedSubtree(
+                        key: ValueKey(_expanded),
+                        child: label,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        }
+
+        return TranslatedText(
+          drama.description,
+          builder: build,
+          placeholder: build(null),
         );
       },
     );
@@ -1236,13 +1305,20 @@ class _DetailPageState extends State<DetailPage> {
       );
 
   Widget _episodeError(DramaDetails details, bool autofocus) {
+    final unavailable = details.errorCode == 'source_unavailable';
     return StatusView(
       key: const ValueKey('error'),
-      title: details.error != null ? tr('剧集信息暂时不可用') : tr('暂时没有可播放的集数'),
-      message: details.error ?? tr('可以更新剧集信息后重试。'),
+      title: unavailable
+          ? tr('剧集已下架或不存在')
+          : details.error != null
+          ? tr('剧集信息暂时不可用')
+          : tr('暂时没有可播放的集数'),
+      message: unavailable
+          ? tr('该剧集可能已被下架或删除。')
+          : details.error ?? tr('可以更新剧集信息后重试。'),
       icon: Icons.error_outline_rounded,
-      action: tr('重试'),
-      onAction: details.load,
+      action: unavailable ? null : tr('重试'),
+      onAction: unavailable ? null : details.load,
       autofocus: autofocus,
     );
   }
@@ -1817,9 +1893,23 @@ class _DescriptionDialogState extends State<_DescriptionDialog> {
         width: 560,
         child: SingleChildScrollView(
           controller: _scroll,
-          child: Text(
-            widget.drama.description,
-            style: const TextStyle(fontSize: 16, height: 1.7),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 12,
+            children: [
+              Text(
+                widget.drama.description,
+                style: const TextStyle(fontSize: 16, height: 1.7),
+              ),
+              TranslatedText(
+                widget.drama.description,
+                style: const TextStyle(
+                  fontSize: 16,
+                  height: 1.7,
+                  fontStyle: FontStyle.italic,
+                ),
+              ),
+            ],
           ),
         ),
       ),

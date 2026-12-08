@@ -33,6 +33,24 @@ Matcher _failure(Object message) => throwsA(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('native rate limits retain the retry instant and error details', () {
+    final failure = AppFailure.fromNative({
+      'ok': false,
+      'error': '站源限流',
+      'code': 'source_blocked',
+      'retryAt': '2026-12-01T08:00:01.123456789+08:00',
+    });
+    expect(failure.message, '站源限流');
+    expect(failure.code, 'source_blocked');
+    expect(failure.retryAt, DateTime.utc(2026, 12, 1, 0, 0, 1, 123, 456));
+    for (final response in <Map<String, dynamic>>[
+      {'error': '旧版核心错误'},
+      {'retryAt': 'invalid'},
+    ]) {
+      expect(AppFailure.fromNative(response).retryAt, isNull);
+    }
+  });
+
   test('sources outside this edition never reach the native core', () async {
     final repository = NativeRepository(background: true);
     for (final source in [
@@ -128,11 +146,7 @@ void main() {
     });
     final repository = NativeRepository()..access = store;
     expect(await repository.rankingBoards(), isEmpty);
-    const board = RankingBoard(
-      id: 'hot',
-      source: 'hongguo',
-      name: '热播榜',
-    );
+    const board = RankingBoard(id: 'hot', source: 'hongguo', name: '热播榜');
     for (final request in [
       () => repository.catalog('hongguo'),
       () => repository.catalog('hongguo', query: '测试'),
@@ -143,6 +157,14 @@ void main() {
       () => repository.rankings(board),
     ]) {
       await expectLater(request(), _failure('当前用户没有此操作权限'));
+    }
+    for (final request in [
+      () => repository.sourceAccountCaptcha('sorani'),
+      () => repository.sourceAccountLogin('sorani', {'identifier': 'u'}),
+      () => repository.sourceAccountLogout('sorani'),
+      () => repository.ensureGuestSourceAccount('sorani'),
+    ]) {
+      await expectLater(request(), _failure('仅管理员可登录或退出站源账号'));
     }
   });
 }

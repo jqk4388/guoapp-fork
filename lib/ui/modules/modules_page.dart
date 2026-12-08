@@ -11,12 +11,12 @@ import '../../core_bridge.dart';
 import '../../lan_module_server.dart';
 import '../../local_store.dart';
 import '../../models.dart';
+import '../../source_account.dart';
 import '../../source_modules.dart';
 import '../app_scope.dart';
 import '../settings/settings_rows.dart';
 import 'lan_transfer_dialog.dart';
 import 'module_install.dart';
-import '../settings/sorani_account_view.dart';
 import '../settings/source_account_view.dart';
 import '../widgets/bar_button.dart';
 import '../widgets/focus_ring.dart';
@@ -74,6 +74,7 @@ class _ModulesPageState extends State<ModulesPage>
   ModuleStore? _index;
   String? _indexError;
   bool _busy = false;
+  var _revision = 0;
   final _groupsScope = FocusScopeNode(
     debugLabel: 'modules-groups',
     traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
@@ -122,6 +123,7 @@ class _ModulesPageState extends State<ModulesPage>
         setState(() {
           _modules = modules;
           _error = null;
+          _revision++;
         });
       }
     } catch (failure) {
@@ -431,11 +433,13 @@ class _ModulesPageState extends State<ModulesPage>
       }
     }
     Widget card(SourceModule module) => _InstalledCard(
+      key: ValueKey(module.id),
       module: module,
       update: _updateFor(module, latest[module.id]),
       enabled: _store.sourceEnabled(module.id),
       onToggle: _toggleFor(module),
       admin: _store.profile.admin,
+      revision: _revision,
       onDetails: AppScope.of(context).television
           ? () => _menu(module, _updateFor(module, latest[module.id]))
           : () => _details(module),
@@ -917,11 +921,13 @@ ButtonStyle _cardButton(ColorScheme colors, {bool primary = false}) =>
 
 class _InstalledCard extends StatelessWidget {
   const _InstalledCard({
+    super.key,
     required this.module,
     required this.update,
     required this.enabled,
     required this.onToggle,
     required this.admin,
+    required this.revision,
     required this.onDetails,
     required this.onUpdate,
     required this.onUninstall,
@@ -931,6 +937,7 @@ class _InstalledCard extends StatelessWidget {
   final bool enabled;
   final ValueChanged<bool>? onToggle;
   final bool admin;
+  final int revision;
   final VoidCallback onDetails;
   final VoidCallback? onUpdate;
   final VoidCallback? onUninstall;
@@ -964,13 +971,13 @@ class _InstalledCard extends StatelessWidget {
             ),
       onTap: onDetails,
       leading: [
-        if (!television && module.id == 'sorani' && soraniAccountAvailable())
-          SoraniAccountButton(admin: admin, style: _cardButton(colors))
-        else if (!television && module.capabilities.contains('account'))
+        if (!television && sourceAccountAvailable(module.id))
           SourceAccountButton(
+            key: ValueKey(module.id),
             source: module.id,
-            name: module.name,
+            sourceName: module.name,
             admin: admin,
+            revision: revision,
             style: _cardButton(colors),
           ),
       ],
@@ -1108,11 +1115,12 @@ class _ModuleTitle extends StatelessWidget {
   }
 }
 
-List<(String, String, int)> _moduleFacts(
+List<(String, String, int, bool, bool)> _moduleFacts(
   SourceModule module, {
   required bool install,
 }) {
   final version = module.version.isEmpty ? tr('未标注') : module.version;
+  final dynamicHosts = module.dynamicHosts;
   return [
     (
       tr('版本'),
@@ -1120,10 +1128,36 @@ List<(String, String, int)> _moduleFacts(
           ? '${module.previous.isEmpty ? tr('未标注') : module.previous} → $version'
           : version,
       1,
+      false,
+      false,
     ),
-    (tr('标识'), module.id, 1),
-    (tr('内容分级'), module.adult ? tr('限制级') : tr('非限制级'), 1),
-    (tr('可访问的域名'), module.hosts.isEmpty ? tr('无') : module.hosts.join('\n'), 1),
+    (tr('标识'), module.id, 1, false, false),
+    (tr('内容分级'), module.adult ? tr('限制级') : tr('非限制级'), 1, false, false),
+    (
+      tr('可访问的域名'),
+      module.hosts.isEmpty ? tr('无') : module.hosts.join('\n'),
+      1,
+      false,
+      true,
+    ),
+    if (dynamicHosts != null)
+      (
+        tr('动态域名'),
+        describeDynamicHostPolicy(module),
+        3,
+        isDynamicHostWarning(module),
+        false,
+      ),
+    if (!install && dynamicHosts != null)
+      (
+        tr('当前动态域名'),
+        dynamicHosts.active.isEmpty
+            ? tr('尚未获取')
+            : dynamicHosts.active.join('\n'),
+        1,
+        false,
+        true,
+      ),
     (
       tr('提供的功能'),
       [
@@ -1132,14 +1166,17 @@ List<(String, String, int)> _moduleFacts(
           moduleCapabilityNames[name] ?? name,
       ].join(tr('、')),
       2,
+      false,
+      false,
     ),
   ];
 }
 
 class _ModuleFact extends StatelessWidget {
-  const _ModuleFact(this.title, this.body);
+  const _ModuleFact(this.title, this.body, {this.warning = false});
   final String title;
   final String body;
+  final bool warning;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -1149,7 +1186,12 @@ class _ModuleFact extends StatelessWidget {
       spacing: 4,
       children: [
         Text(title, style: Theme.of(context).textTheme.labelLarge),
-        Text(body),
+        Text(
+          body,
+          style: warning
+              ? TextStyle(color: Theme.of(context).colorScheme.error)
+              : null,
+        ),
       ],
     ),
   );
@@ -1168,7 +1210,8 @@ class _ModuleDetails extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final television = AppScope.of(context).television;
-    final label = Theme.of(context).textTheme.labelLarge;
+    final theme = Theme.of(context);
+    final label = theme.textTheme.labelLarge;
     final facts = _moduleFacts(module, install: install);
     final content = SingleChildScrollView(
       child: Column(
@@ -1189,7 +1232,7 @@ class _ModuleDetails extends StatelessWidget {
                 defaultVerticalAlignment: TableCellVerticalAlignment.baseline,
                 textBaseline: TextBaseline.alphabetic,
                 children: [
-                  for (final (title, body, lines) in facts)
+                  for (final (title, body, lines, warning, list) in facts)
                     TableRow(
                       children: [
                         Padding(
@@ -1198,10 +1241,15 @@ class _ModuleDetails extends StatelessWidget {
                         ),
                         Padding(
                           padding: const EdgeInsets.only(bottom: 12),
-                          child: _FoldedText(
-                            body,
-                            maxLines: lines,
-                            list: body.contains('\n'),
+                          child: DefaultTextStyle.merge(
+                            style: warning
+                                ? TextStyle(color: theme.colorScheme.error)
+                                : null,
+                            child: _FoldedText(
+                              body,
+                              maxLines: lines,
+                              list: list && body.contains('\n'),
+                            ),
                           ),
                         ),
                       ],
@@ -1210,7 +1258,8 @@ class _ModuleDetails extends StatelessWidget {
               ),
             )
           else
-            for (final (title, body, _) in facts) _ModuleFact(title, body),
+            for (final (title, body, _, warning, _) in facts)
+              _ModuleFact(title, body, warning: warning),
         ],
       ),
     );
@@ -1404,12 +1453,10 @@ class _ModuleMenu extends StatelessWidget {
         ],
       ),
       actions: [
-        if (module.id == 'sorani' && soraniAccountAvailable())
-          SoraniAccountButton(admin: admin)
-        else if (module.capabilities.contains('account'))
+        if (sourceAccountAvailable(module.id))
           SourceAccountButton(
             source: module.id,
-            name: module.name,
+            sourceName: module.name,
             admin: admin,
           ),
         if (update != null)

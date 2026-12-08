@@ -36,7 +36,7 @@ const englishTexts = <String, String>{
   '当前环境不支持下载': 'Downloads aren\'t supported here',
   '当前环境不支持处理下载': 'Processing downloads isn\'t supported here',
   '当前环境不支持缓存弹幕': 'Caching danmaku isn\'t supported here',
-  '当前版本不支持登录青空次元': 'This version doesn\'t support signing in to Sorani',
+  '当前版本不支持登录此站源': 'This version doesn\'t support signing in to this source',
   '仅管理员可修改本机资源设置': 'Only the admin can change this device\'s resource settings',
   '本集暂不支持弹幕': 'Danmaku isn\'t available for this episode',
   '当前版本不包含此站源': 'This version doesn\'t include this source',
@@ -44,8 +44,7 @@ const englishTexts = <String, String>{
   '当前用户仅支持在线观看': 'The current user can only watch online',
   '仅管理员可更改下载目录': 'Only the admin can change the download folder',
   '仅管理员可删除全部数据': 'Only the admin can delete all data',
-  '仅管理员可登录或退出青空次元账号':
-      'Only the admin can sign in to or out of the Sorani account',
+  '仅管理员可登录或退出站源账号': 'Only the admin can sign in to or out of source accounts',
   '请先解锁当前用户': 'Unlock the current user first',
   '读取失败，请重试': 'Failed to load. Please try again',
   '用户已切换，请重新操作': 'The user has changed. Please try again',
@@ -104,7 +103,7 @@ const englishTexts = <String, String>{
       'Episode {0} hasn\'t been converted to mp4 yet and can\'t be exported',
   '已导出，但 App 内副本未能删除：{0}':
       'Exported, but the in-app copy couldn\'t be deleted: {0}',
-  '、': ',',
+  '、': ', ',
   '未命名': 'Untitled',
   '第{0}集': 'Ep. {0}',
   '第{0}-{1}集等{2}集': 'Ep. {0}-{1} and more ({2} episodes)',
@@ -123,6 +122,7 @@ const englishTexts = <String, String>{
   '第{0}{1}已上线': 'Season {0} is out',
   '更新{0}季': '{0} new seasons',
   '系列剧提醒无效': 'Invalid series reminder',
+  '系列目录无效': 'Invalid series catalog',
   '追剧状态无效': 'Invalid follow state',
   '追剧检查记录无效': 'Invalid follow check record',
   '页面不存在': 'Page not found',
@@ -178,11 +178,7 @@ const englishTexts = <String, String>{
   '密码输入过于频繁，请稍后再试': 'Too many password attempts. Try again later',
   '密码不正确': 'Incorrect password',
   '用户名需要 1 至 40 个字符': 'Username must be 1 to 40 characters',
-  '请先为管理员设置密码，再创建或修改其他用户':
-      'Set an admin password before creating or editing other users',
   '最多支持 20 个本地用户': 'Up to 20 local users are supported',
-  '存在其他用户时不能取消管理员密码':
-      'The admin password can\'t be removed while other users exist',
   '密码需要 6 至 128 个字符': 'Password must be 6 to 128 characters',
   '不能删除管理员': 'The admin can\'t be deleted',
   '备份超过 8 MiB 保存上限，请先整理记录；尚未写出备份文件':
@@ -323,6 +319,8 @@ const englishTexts = <String, String>{
   '继续播放 · 第 {0} 集': 'Continue · Episode {0}',
   '立即播放': 'Play now',
   '剧集信息暂时不可用': 'Drama info is unavailable right now',
+  '剧集已下架或不存在': 'This drama has been taken down or does not exist',
+  '该剧集可能已被下架或删除。': 'This drama may have been taken down or removed.',
   '暂时没有可播放的集数': 'No playable episodes yet',
   '可以更新剧集信息后重试。': 'Update the drama info and try again.',
   '重试': 'Retry',
@@ -332,7 +330,7 @@ const englishTexts = <String, String>{
   '定位当前': 'Jump to current',
   '正在浏览': 'Browsing',
   '选集分段': 'Episode ranges',
-  '，': ',',
+  '，': ', ',
   '看至第{0}集': 'Watched to ep. {0}',
   '待上线': 'Coming soon',
   '系列多季': 'Multiple seasons',
@@ -483,9 +481,24 @@ const englishTexts = <String, String>{
   '管理站源': 'Manage sources',
   '未能切换站源，请重试': 'Couldn\'t switch sources. Please try again',
   '取消追剧 {0} 部？': 'Unfollow {0} dramas?',
+  '取消追剧该系列（共 {0} 季）？': 'Unfollow this series ({0} seasons)?',
+  '取消追剧 {0} 项（共 {1} 季）？': 'Unfollow {0} items ({1} seasons)?',
+  '将取消所选系列中全部已追季，观看记录会保留。':
+      'All followed seasons in the selected series will be unfollowed. Watch history will be kept.',
   '观看记录会保留。': 'Watch history will be kept.',
+  '在看第{0}季': 'Watching S{0}',
+  '共{0}季': '{0} seasons',
   '取消追剧': 'Unfollow',
   '搜索追剧': 'Search follows',
+  '检查中 {0}/{1}': 'Checking {0}/{1}',
+  '已停止，发现 {0} 部有更新': 'Stopped. Found updates for {0} follows',
+  '已停止检查更新': 'Stopped checking for updates',
+  '当前追剧无需检查更新': 'No followed dramas need checking',
+  '发现 {0} 部有更新，{1} 部检查失败':
+      'Found updates for {0} follows ({1} failed)',
+  '发现 {0} 部追剧有更新': 'Found updates for {0} follows',
+  '暂无更新，{0} 部检查失败': 'No updates found ({0} failed)',
+  '已检查 {0} 部追剧，暂无更新': 'Checked {0} follows; no updates',
   '有更新': 'Updated',
   '其他追剧': 'Other follows',
   '还没有追剧': 'Not following anything yet',
@@ -528,10 +541,13 @@ const englishTexts = <String, String>{
   '设备注册未完成': 'Device registration incomplete',
   '{0} 已安装，但{1}；下次打开应用时会再次注册':
       '{0} is installed, but {1}. It will register again next time the app opens',
+  '游客账号注册未完成': 'Guest account registration incomplete',
+  '{0} 已安装，但{1}；稍后可在模块页手动登录':
+      '{0} is installed, but {1}. You can sign in manually from the Modules page later',
   '{0}：{1}': '{0}: {1}',
   '站源{0}失败：{1}': 'Source {0} failed: {1}',
   '安装': 'Install',
-  '；': ';',
+  '；': '; ',
   '已{0} {1} 个站源': '{0}: {1} sources done',
   '{0} 个失败：{1}': '{0} failed: {1}',
   '无法读取模块仓库，备份里的模块未安装：{0}':
@@ -600,6 +616,19 @@ const englishTexts = <String, String>{
   '内容分级': 'Content rating',
   '非限制级': 'Unrestricted',
   '可访问的域名': 'Accessible domains',
+  '动态域名': 'Dynamic domains',
+  '当前动态域名': 'Active dynamic domains',
+  '尚未获取': 'Not resolved yet',
+  '由 {0} 动态发现的 {1} 公网域名（最多 {2} 个）':
+      'Public {1} domains discovered from {0} (up to {2})',
+  '由 {0} 动态发现的 {1} 公网域名及子域名（最多 {2} 个）':
+      'Public {1} domains and subdomains discovered from {0} (up to {2})',
+  '模块可自行注册任意 {0} 公网域名（最多 {1} 个），请仅安装信任来源的模块':
+      'Module can register any public {0} domain (up to {1}). Only install from trusted sources',
+  '模块可自行注册任意 {0} 公网域名及子域名（最多 {1} 个），请仅安装信任来源的模块':
+      'Module can register any public {0} domain and its subdomains (up to {1}). Only install from trusted sources',
+  '注意：该模块支持账号登录，账号凭证可能发往动态域名':
+      'Warning: This module supports account login; credentials may be sent to dynamic domains',
   '无': 'None',
   '提供的功能': 'Features',
   '目录、详情和播放': 'Catalog, details and playback',
@@ -701,6 +730,14 @@ const englishTexts = <String, String>{
   '后台播放': 'Background playback',
   '离开应用或锁屏后继续播放': 'Keep playing after leaving the app or locking the screen',
   '最小化后继续播放': 'Keep playing when minimized',
+  '退出播放页后继续播放': 'Keep playing after leaving player',
+  '播放中返回主界面时保持音频播放，在底部显示控制条':
+      'Keep audio playing when returning to the main screen, with a mini control bar at the bottom',
+  '播放中返回主界面时继续播放': 'Keep playing when returning to the main screen',
+  '播放失败': 'Playback failed',
+  '正在加载 · {0}': 'Loading · {0}',
+  '已暂停 · {0}': 'Paused · {0}',
+  '停止播放': 'Stop playback',
   '播完本集': 'End of episode',
   '{0} 分钟': '{0} min',
   '定时停止 · 本集播完后暂停': 'Sleep timer · pause after this episode',
@@ -790,10 +827,10 @@ const englishTexts = <String, String>{
   '备份已保存': 'Backup saved',
   '备份文件过大或无法读取': 'The backup file is too large or can\'t be read',
   '恢复备份？': 'Restore backup?',
-  '包含 {0} 个用户、{1} 个模块。': 'Contains {0} users and {1} modules.',
-  '包含 {0} 个用户。': 'Contains {0} users.',
+  '包含 {0} 个用户、{1} 个模块。': 'Contains {0} users and {1} modules. ',
+  '包含 {0} 个用户。': 'Contains {0} users. ',
   '将替换本机的用户、追剧、观看记录、偏好设置和站源开关；已下载视频保留。':
-      'This replaces the users, follows, watch history, preferences and source switches on this device; downloaded videos are kept.',
+      'This replaces the users, follows, watch history, preferences and source switches on this device; downloaded videos are kept. ',
   '恢复后使用备份内的管理员密码登录，并可选择安装本机缺少的模块。':
       'After restoring, sign in with the admin password from the backup, and optionally install modules missing on this device.',
   '恢复后使用备份内的管理员密码登录。':
@@ -916,6 +953,9 @@ const englishTexts = <String, String>{
   '预开下一集': 'Preopen next episode',
   '提前打开下一集的播放器，切集无需等待':
       'Opens the next episode\'s player in advance so switching is instant',
+  '过滤 HLS 插播广告': 'Filter HLS mid-roll ads',
+  '播放和下载时跳过 m3u8 中的插播广告切片；如个别视频缺段可关闭，下次打开或新建下载时生效':
+      'Skips inserted ad segments in m3u8 playlists during playback and downloads. Turn off if a video is missing scenes; takes effect next time a video opens or downloads',
   '横屏视频也使用竖屏样式': 'Portrait style for landscape videos',
   '竖屏观看横屏视频时画面居中，上下滑动切集，点选集右边的按钮进入全屏':
       'Landscape videos are centered in portrait mode; swipe up or down to switch episodes, and tap the button next to Episodes for fullscreen',
@@ -961,6 +1001,10 @@ const englishTexts = <String, String>{
   '窗口始终显示在其他窗口上方，重启应用后仍然生效':
       'Keeps the window above others, even after restarting the app',
   '小窗置顶': 'Mini player always on top',
+  '鼠标穿透': 'Click-through',
+  '退出小窗': 'Exit mini player',
+  '可在右下角任务栏托盘图标中开关鼠标穿透或退出小窗':
+      'Toggle click-through or exit the mini player from the taskbar tray icon',
   '进入小窗播放时自动置顶窗口，关闭后小窗不再强制置顶':
       'Keeps the mini player above other windows; when off, the mini player is not forced on top',
   '小窗贴边隐藏': 'Hide mini player at edges',
@@ -1032,15 +1076,18 @@ const englishTexts = <String, String>{
   '支持 HTTP、HTTPS、SOCKS5': 'Supports HTTP, HTTPS and SOCKS5',
   '退出登录': 'Sign out',
   '登录': 'Sign in',
-  '请输入用户名或邮箱和密码': 'Enter your username or email and password',
+  '请输入{0}': 'Enter {0}',
   '安全验证': 'Security check',
+  '正在完成安全验证': 'Completing the security check',
+  '设备号无效': 'Invalid device ID',
+  '安全验证失败': 'Security check failed',
   '用户名或邮箱': 'Username or email',
   '密码': 'Password',
   '没有账号？在浏览器中注册': 'No account? Sign up in the browser',
   '按左右方向键移动拼图块，对齐后按确定键':
       'Use the left and right keys to move the puzzle piece, then press OK when aligned',
   '拖动下方滑块，让拼图块与缺口重合': 'Drag the slider so the puzzle piece fits the gap',
-  '登录青空': 'Sign in to Sorani',
+  '登录{0}': 'Sign in to {0}',
   '换一张': 'Another one',
   '暂不可用': 'Unavailable',
   '选择下载保存位置': 'Choose download location',
@@ -1114,6 +1161,11 @@ const englishTexts = <String, String>{
   '不再提醒': 'Don\'t remind',
   '忽略此版本': 'Ignore this version',
   '忽略': 'Ignore',
+  '加速下载': 'Mirror download',
+  'GitHub 发布页': 'GitHub release',
+  '正在选择可用镜像…': 'Finding an available mirror…',
+  '镜像暂不可用，已改为打开 GitHub 发布页':
+      'Mirrors are temporarily unavailable; opening GitHub release instead',
   '正在验证…': 'Verifying…',
   '选择用户': 'Choose user',
   '本地记录已锁定': 'Local records locked',
@@ -1129,8 +1181,6 @@ const englishTexts = <String, String>{
       'Without a password, switching to this user needs no verification',
   '新密码': 'New password',
   '留空保留原密码': 'Leave blank to keep the current password',
-  '设置密码': 'Set password',
-  '设置后才能添加其他用户': 'Required before adding other users',
   '至少 6 位': 'At least 6 characters',
   '再次输入密码': 'Re-enter password',
   '用户名': 'Username',
@@ -1146,8 +1196,8 @@ const englishTexts = <String, String>{
   '允许下载': 'Allow downloads',
   '可下载和管理本机视频；关闭后仅在线观看，下载入口置灰':
       'Can download and manage videos on this device; when off, online only and download options are disabled',
-  '管理员可以访问全部站源和功能。存在其他用户时不能取消管理员密码。':
-      'The admin can access all sources and features. The admin password can\'t be removed while other users exist.',
+  '管理员可以访问全部站源和功能；如需限制其他用户切回管理员，可为管理员设置密码。':
+      'The admin can access all sources and features. Set an admin password if you want to prevent other users from switching back.',
   '删除用户': 'Delete user',
   '正在保存…': 'Saving…',
   '管理员 · 全部权限': 'Admin · Full access',
@@ -1166,16 +1216,21 @@ const englishTexts = <String, String>{
   '编辑管理员': 'Edit admin',
   '编辑用户': 'Edit user',
   '编辑 {0}': 'Edit {0}',
-  '需要先为管理员设置密码': 'Set an admin password first',
   '最多 {0} 个用户': 'Up to {0} users',
   '启动时需要登录': 'Require sign-in on launch',
-  '每次打开应用先选择用户并输入密码':
-      'Choose a user and enter a password every time the app opens',
+  '无痕浏览': 'Incognito browsing',
+  '不保存观看记录、搜索记录与本地缓存，退出或关闭后回到原站源':
+      'Does not save watch history, search history, or local cache; returns to the previous source when closed or restarted',
+  '备份无痕浏览设置无效': 'Invalid incognito browsing setting in backup',
+  '每次打开应用先选择用户，有密码的用户需验证':
+      'Choose a user every time the app opens; users with a password must verify',
   '锁定当前用户': 'Lock current user',
   '回到登录页，再次使用需要输入密码':
       'Returns to the sign-in page; a password is required to continue',
   '各用户的追剧和观看记录独立保存，下载文件由本机共享。轻点用户即可切换，有密码的用户需要先验证。':
       'Each user\'s follows and watch history are kept separately; downloads are shared on this device. Tap a user to switch; users with a password must verify first.',
+  '管理员当前未设置密码，其他用户可直接切回管理员。':
+      'The admin has no password; other users can switch back directly.',
   '有密码': 'Has password',
   '{0} 个': '{0} items',
   '重试海报': 'Retry poster',
@@ -1315,4 +1370,17 @@ const englishTexts = <String, String>{
       'Episode {0} has a different video format from the others and can\'t be merged losslessly. Select episodes with the same format, or delete and re-download them.',
   '第 {0} 集的音轨有无状态和其余集不同，无法无损合并。请分开选择格式相同的集，或删除后重新下载这些集。':
       'Episode {0} differs from the others in whether it has an audio track and can\'t be merged losslessly. Select episodes with the same format, or delete and re-download them.',
+  '翻译站源内容': 'Translate source content',
+  '在标题和简介下方显示设备端翻译，首次开启需下载约 30 MB 翻译模型':
+      'Shows on-device translations under titles and synopses. The first time downloads a translation model of about 30 MB',
+  '翻译模型下载失败，请检查网络后重试':
+      'Translation model download failed. Check your network and try again',
+  '翻译模型已就绪': 'Translation model ready',
+  '正在下载翻译模型': 'Downloading translation model',
+  '正在下载翻译模型（约 30 MB），已用时 {0}':
+      'Downloading translation model (about 30 MB), {0} elapsed',
+  '约 30 MB，用时取决于网络速度。下载完成后会自动开启翻译，可以先关闭此窗口。':
+      'About 30 MB; how long it takes depends on your network. Translation turns on automatically when it finishes, so you can close this window.',
+  '已用时 {0}': '{0} elapsed',
+  '后台下载': 'Run in background',
 };

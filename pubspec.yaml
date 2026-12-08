@@ -1,7 +1,7 @@
 name: duanju_app
 description: 独立运行的多端短剧应用
 publish_to: none
-version: 2.0.5+121
+version: 2.0.8+122
 
 environment:
   sdk: '>=3.12.0 <4.0.0'
@@ -35,6 +35,7 @@ dependencies:
   lpinyin: ^2.0.3
   flutter_inappwebview: 6.2.0-beta.3
   qr: ^4.0.1
+  google_mlkit_translation: 0.15.1
 
 dev_dependencies:
   flutter_test:

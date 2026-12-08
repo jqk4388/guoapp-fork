@@ -24,7 +24,9 @@ class DramaDetails extends ChangeNotifier {
   List<DramaSeason> _seasons = const [];
   String _warning = '';
   String? _error;
+  String _errorCode = '';
   bool _loading = false;
+  bool _seasonsLoaded = false;
   int _group = 0;
   int _generation = 0;
   bool _disposed = false;
@@ -34,6 +36,7 @@ class DramaDetails extends ChangeNotifier {
   List<DramaSeason> get seasons => _seasons;
   String get warning => _warning;
   String? get error => _error;
+  String get errorCode => _errorCode;
   bool get loading => _loading;
   bool get allowed =>
       store.profileEpoch == _epoch && store.allowsSource(_drama.source);
@@ -69,8 +72,10 @@ class DramaDetails extends ChangeNotifier {
     final generation = ++_generation;
     _loading = true;
     _error = null;
+    _errorCode = '';
     _notify();
     if (!_seasons.any((season) => season.drama.id == _drama.id)) {
+      _seasonsLoaded = false;
       unawaited(_loadSeasons(generation));
     }
     try {
@@ -87,7 +92,8 @@ class DramaDetails extends ChangeNotifier {
       unawaited(_supplement(generation));
     } catch (error) {
       if (!_current(generation)) return;
-      _error = error.toString();
+      _error = error is AppFailure ? error.message : error.toString();
+      _errorCode = error is AppFailure ? error.code : '';
       _loading = false;
       _notify();
       repository.catalogUpdates.publish(_drama, retryCover: true);
@@ -99,21 +105,50 @@ class DramaDetails extends ChangeNotifier {
       final seasons = await repository.seasons(_drama);
       if (!_current(generation)) return;
       _seasons = seasons;
+      _seasonsLoaded = true;
       _notify();
       _seedFollowSeasons();
     } catch (_) {}
   }
 
   void _seedFollowSeasons() {
-    if (_seasons.isEmpty ||
-        !allowed ||
-        !store.isFavorite(_drama.id) ||
-        store.following(_drama.id)?.seasonsSeeded == true) {
+    if (!_seasonsLoaded || !allowed) return;
+    if (_seasons.isEmpty) {
+      if (!SourceSite.byId(_drama.source).seasons ||
+          !store.isFavorite(_drama.id)) {
+        return;
+      }
+      final state = store.following(_drama.id);
+      if (state == null ||
+          (state.seasonsSeeded &&
+              state.seasonsCataloged &&
+              state.seriesCatalog.isEmpty)) {
+        return;
+      }
+      unawaited(
+        store
+            .observeFollowSeasons(_drama.id, const [], baseline: true)
+            .catchError((Object _) {}),
+      );
       return;
     }
+    final catalog = catalogFromDramaSeasons(_seasons);
+    final targets = <String, List<DramaSeason>>{};
+    for (final season in _seasons) {
+      final id = season.drama.id;
+      if (!store.isFavorite(id)) continue;
+      final state = store.following(id);
+      if (state == null) continue;
+      if (!state.seasonsSeeded ||
+          !state.seasonsCataloged ||
+          !sameSeriesCatalog(state.seriesCatalog, catalog)) {
+        targets[id] = _seasons;
+      }
+    }
+    if (targets.isEmpty) return;
     unawaited(
       store
-          .observeFollowSeasons(_drama.id, _seasons, baseline: true)
+          .observeFollowSeasonsBatch(targets, baseline: true)
           .catchError((Object _) {}),
     );
   }
