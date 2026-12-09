@@ -20,6 +20,7 @@ type ProviderMedia struct {
 	Playlist    string
 	HLSKey      []byte
 	CENCKey     []byte
+	PESKey      []byte
 	Quality     int
 	Variants    []ProviderMedia
 }

@@ -251,6 +251,14 @@ func (p *jsProvider) hostUtilities(instance *jsInstance) map[string]any {
 			}
 			return bytesValue(plain), nil
 		},
+		// supports 让模块判断当前 App 是否支持某个可选能力；老版本 App 没有这个函数，模块据此走兜底逻辑。
+		"supports": func(name string) bool {
+			switch name {
+			case "pesKey":
+				return true
+			}
+			return false
+		},
 		"ecdhP256KeyPair": func() (*goja.Object, error) {
 			private, err := ecdh.P256().GenerateKey(rand.Reader)
 			if err != nil {

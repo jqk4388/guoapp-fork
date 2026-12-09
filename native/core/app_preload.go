@@ -111,6 +111,9 @@ func (stream *nativeStreamServer) nativePrefetch(ctx context.Context, token, ent
 			}
 			if playlist {
 				asset.contentType = "application/vnd.apple.mpegurl"
+			} else if len(session.pesKey) == 16 {
+				// PES 载荷级加密的分片由 nativeServe 边下边解，缓存下来的密文前缀会被当成明文喂给播放器。
+				return true
 			}
 			remaining -= int64(len(body))
 			session.mu.Lock()

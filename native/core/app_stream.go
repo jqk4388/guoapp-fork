@@ -66,6 +66,7 @@ type nativeStreamSession struct {
 	cencAuto     bool
 	cencMu       sync.Mutex
 	cenc         *cencLayout
+	pesKey       []byte
 }
 
 type nativeStreamServer struct {
@@ -222,7 +223,7 @@ func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia)
 	stream.listenerMu.Lock()
 	origin := stream.address
 	stream.listenerMu.Unlock()
-	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: append([]byte(nil), media.CENCKey...), ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
+	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: append([]byte(nil), media.CENCKey...), pesKey: append([]byte(nil), media.PESKey...), ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
 	stream.mu.Lock()
 	for id, old := range stream.sessions {
 		if time.Since(old.lastUsed) > 10*time.Minute {
@@ -516,6 +517,24 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		}
 		writer.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		_, _ = io.WriteString(writer, session.lanPlaylist(request, rewritten))
+		return
+	}
+	if request.Method == http.MethodGet && len(session.pesKey) == 16 && asset.kind == "segment" && nativeWholeBody(response) {
+		// 阿里云私有加密分片：边下边解 PES 载荷，长度不变，所以 Content-Length 原样透传。
+		body, err := newPESDecryptReader(reader, session.pesKey)
+		if err != nil {
+			http.Error(writer, "分片密钥无效", http.StatusBadGateway)
+			return
+		}
+		for _, name := range []string{"Content-Type", "Content-Length", "Content-Range"} {
+			if value := response.Header.Get(name); value != "" {
+				writer.Header().Set(name, value)
+			}
+		}
+		writer.WriteHeader(response.StatusCode)
+		buf := getStreamCopyBuffer()
+		defer putStreamCopyBuffer(buf)
+		_, _ = io.CopyBuffer(streamWriterOnly{writer}, body, buf[:])
 		return
 	}
 	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
