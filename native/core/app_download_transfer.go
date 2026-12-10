@@ -22,6 +22,7 @@ type nativeDownloadAsset struct {
 	name    string
 	data    []byte
 	key     bool
+	pesKey  []byte
 }
 
 type nativeDownloadBundle struct {
@@ -56,7 +57,7 @@ func (manager *nativeDownloads) transferMedia(ctx context.Context, job nativeDow
 		bundle.assets = []nativeDownloadAsset{{address: media.URL, name: entry}}
 	}
 	directory := manager.jobDirectory(job)
-	identity := entry + "\x00" + media.URL + "\x00" + hex.EncodeToString(media.CENCKey) + "\x00" + strconv.Itoa(bundle.quality)
+	identity := entry + "\x00" + media.URL + "\x00" + hex.EncodeToString(media.CENCKey) + "\x00" + hex.EncodeToString(media.PESKey) + "\x00" + strconv.Itoa(bundle.quality)
 	if hls {
 		for _, asset := range bundle.assets {
 			identity += "\x00" + asset.address + "\x00" + string(asset.data)
@@ -89,7 +90,7 @@ func (manager *nativeDownloads) transferMedia(ctx context.Context, job nativeDow
 			err = nativeDownloadWrite(target, asset.data)
 			size = int64(len(asset.data))
 		} else {
-			size, err = manager.downloadFile(ctx, asset.address, media.Referer, target, asset.key, func(received, total int64) {
+			size, err = manager.downloadFile(ctx, asset.address, media.Referer, target, asset.key, asset.pesKey, func(received, total int64) {
 				progress := 0.0
 				if total > 0 {
 					progress = min(1, float64(received)/float64(total))
@@ -142,7 +143,7 @@ func nativeDownloadRange(value string) (int64, int64, int64, bool) {
 	return start, end, total, start >= 0 && end >= start && total > end
 }
 
-func (manager *nativeDownloads) downloadFile(ctx context.Context, address, referer, target string, key bool, progress func(int64, int64)) (int64, error) {
+func (manager *nativeDownloads) downloadFile(ctx context.Context, address, referer, target string, key bool, pesKey []byte, progress func(int64, int64)) (int64, error) {
 	var metadata nativeDownloadFileState
 	if data, err := os.ReadFile(target + ".json"); err == nil {
 		_ = json.Unmarshal(data, &metadata)
@@ -158,13 +159,14 @@ func (manager *nativeDownloads) downloadFile(ctx context.Context, address, refer
 	}
 	partial := target + ".part"
 	offset := int64(0)
-	if metadata.Validator != "" && !key {
+	// PES 分片必须从 0 字节整段解密，续传拿到的是中间密文，无法还原，因此禁止断点续传。
+	if len(pesKey) != 16 && metadata.Validator != "" && !key {
 		if info, err := os.Stat(partial); err == nil && info.Size() > 0 && (metadata.Total <= 0 || info.Size() <= metadata.Total) {
 			offset = info.Size()
 		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		size, restart, err := manager.downloadFileAttempt(ctx, address, referer, target, key, offset, metadata, progress)
+		size, restart, err := manager.downloadFileAttempt(ctx, address, referer, target, key, pesKey, offset, metadata, progress)
 		if !restart {
 			return size, err
 		}
@@ -173,7 +175,7 @@ func (manager *nativeDownloads) downloadFile(ctx context.Context, address, refer
 	return 0, errors.New("服务器无法恢复下载，请重试")
 }
 
-func (manager *nativeDownloads) downloadFileAttempt(ctx context.Context, address, referer, target string, key bool, offset int64, old nativeDownloadFileState, progress func(int64, int64)) (int64, bool, error) {
+func (manager *nativeDownloads) downloadFileAttempt(ctx context.Context, address, referer, target string, key bool, pesKey []byte, offset int64, old nativeDownloadFileState, progress func(int64, int64)) (int64, bool, error) {
 	if !IsProviderHTTPMediaURL(address) {
 		return 0, false, errors.New("媒体下载地址无效")
 	}
@@ -258,8 +260,16 @@ func (manager *nativeDownloads) downloadFileAttempt(ctx context.Context, address
 	}
 	received := offset
 	buffer := make([]byte, 64<<10)
+	var source io.Reader = response.Body
+	if len(pesKey) == 16 && !key && offset == 0 {
+		decrypted, err := newPESDecryptReader(response.Body, pesKey)
+		if err != nil {
+			return 0, false, errors.New("分片密钥无效")
+		}
+		source = decrypted
+	}
 	for {
-		n, readErr := response.Body.Read(buffer)
+		n, readErr := source.Read(buffer)
 		if n > 0 {
 			if key && received+int64(n) > 64 {
 				err = errors.New("视频密钥过大")

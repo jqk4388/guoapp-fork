@@ -66,7 +66,8 @@ type nativeStreamSession struct {
 	cencAuto     bool
 	cencMu       sync.Mutex
 	cenc         *cencLayout
-	pesKey       []byte
+	pesKey           []byte
+	playlistProvided bool
 }
 
 type nativeStreamServer struct {
@@ -223,7 +224,7 @@ func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia)
 	stream.listenerMu.Lock()
 	origin := stream.address
 	stream.listenerMu.Unlock()
-	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: append([]byte(nil), media.CENCKey...), pesKey: append([]byte(nil), media.PESKey...), ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
+	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: append([]byte(nil), media.CENCKey...), pesKey: append([]byte(nil), media.PESKey...), playlistProvided: media.Playlist != "", ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
 	stream.mu.Lock()
 	for id, old := range stream.sessions {
 		if time.Since(old.lastUsed) > 10*time.Minute {
@@ -449,6 +450,19 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		}
 		return
 	}
+	if asset.kind == "segment" && len(session.pesKey) == 16 {
+		// 播放器对 TS 分片发出非 0 起点的 Range（seek / 探测 / 播放出错后自动恢复）时，
+		// 直接转发只会拿到 CDN 的中段密文：PES 与 16 字节块边界都无法对齐，
+		// 整段都是乱码。改为向 CDN 取整段分片，整体解密后再按请求 Range 返回明文。
+		if request.Method == http.MethodGet && nativePESNeedsWholeSegment(request.Header.Get("Range")) {
+			stream.nativeServePESWholeSegment(ctx, writer, request, session, asset, parts[1])
+			return
+		}
+	} else if asset.kind == "segment" && session.playlistProvided {
+		// 模块给了自定义播放列表却没带 pesKey：留一条诊断线索，但不拦截，
+		// 避免误伤同样提供 playlist、却并非 PES 私有加密的其它片源。
+		stream.nativeLog(info, "pes_key_absent", asset.address, "播放列表已提供但 pesKey 缺失", 0, asset.contentType)
+	}
 	upstream, err := http.NewRequestWithContext(ctx, request.Method, asset.address, nil)
 	if err != nil {
 		http.Error(writer, "媒体地址无效", http.StatusBadGateway)
@@ -548,4 +562,83 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		defer putStreamCopyBuffer(buf)
 		_, _ = io.CopyBuffer(streamWriterOnly{writer}, streamReaderOnly{reader}, buf[:])
 	}
+}
+
+// nativePESNeedsWholeSegment 判断播放器是否请求了「非 0 起点」的 Range。
+// 这类请求无法从 PES / AES 块边界开始解密，需要取整段分片整体解密后再切片。
+func nativePESNeedsWholeSegment(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	if !strings.HasPrefix(strings.ToLower(value), "bytes=") {
+		return false
+	}
+	spec := strings.TrimSpace(value[len("bytes="):])
+	if strings.Contains(spec, ",") {
+		return true
+	}
+	return !strings.HasPrefix(spec, "0-")
+}
+
+// nativeServePESWholeSegment 向 CDN 取完整分片、整体做 PES 解密，
+// 再用 http.ServeContent 按播放器请求的 Range 返回明文。
+func (stream *nativeStreamServer) nativeServePESWholeSegment(
+	ctx context.Context,
+	writer http.ResponseWriter,
+	request *http.Request,
+	session *nativeStreamSession,
+	asset nativeStreamAsset,
+	name string,
+) {
+	upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.address, nil)
+	if err != nil {
+		http.Error(writer, "媒体地址无效", http.StatusBadGateway)
+		return
+	}
+	upstream.Header.Set("User-Agent", UserAgent)
+	upstream.Header.Set("Referer", session.referer)
+	// 强制从 0 开始取整段，保证 TS 包、PES 与 AES 块边界对齐。
+	upstream.Header.Set("Range", "bytes=0-")
+	response, err := stream.nativeRequest(upstream)
+	if err != nil {
+		http.Error(writer, "读取媒体失败，请重试", http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		http.Error(writer, "读取媒体失败", response.StatusCode)
+		return
+	}
+	const maxSegment = 128 << 20
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxSegment+1))
+	if err != nil || len(raw) > maxSegment {
+		http.Error(writer, "分片过大或读取失败", http.StatusBadGateway)
+		return
+	}
+	if response.StatusCode == http.StatusPartialContent {
+		start, _, total, valid := nativeContentRange(response.Header.Get("Content-Range"))
+		if !valid || start != 0 || total != int64(len(raw)) {
+			http.Error(writer, "分片响应不完整", http.StatusBadGateway)
+			return
+		}
+	}
+	decrypted, err := newPESDecryptReader(bytes.NewReader(raw), session.pesKey)
+	if err != nil {
+		http.Error(writer, "分片密钥无效", http.StatusBadGateway)
+		return
+	}
+	plain, err := io.ReadAll(decrypted)
+	if err != nil || len(plain) != len(raw) {
+		http.Error(writer, "分片解密失败", http.StatusBadGateway)
+		return
+	}
+	contentType := response.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "video/mp2t"
+	}
+	writer.Header().Set("Content-Type", contentType)
+	writer.Header().Set("Cache-Control", "no-store")
+	// ServeContent 负责解析 Range / If-Range，返回 206 + 正确的 Content-Range。
+	http.ServeContent(writer, request, name, time.Time{}, bytes.NewReader(plain))
 }

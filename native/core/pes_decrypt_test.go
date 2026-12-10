@@ -3,14 +3,13 @@ package core
 import (
 	"bytes"
 	"crypto/aes"
-	"crypto/cipher"
 	"errors"
 	"io"
 	"math/rand"
 	"testing"
 )
 
-// 按阿里云私有加密的方式生成测试分片：明文 PES 载荷整段做 AES-128-CBC（IV 全零、尾巴保留），
+// 按阿里云私有加密的方式生成测试分片：明文 PES 载荷逐 16 字节块做 AES-128-ECB（尾巴保留），
 // 再切进 TS 包，相邻 PES 的包交错，覆盖跨包分块与不足 16 字节的尾巴。
 func buildEncryptedTS(rnd *rand.Rand, key []byte) (plain []byte, sealed []byte, tailBytes int) {
 	block, _ := aes.NewCipher(key)
@@ -36,9 +35,9 @@ func buildEncryptedTS(rnd *rand.Rand, key []byte) (plain []byte, sealed []byte, 
 		pesHeader := make([]byte, header)
 		pesHeader[2], pesHeader[3], pesHeader[8] = 1, item.sid, byte(header-9)
 		sealedData := append([]byte(nil), item.data...)
-		blocks := len(item.data) / 16 * 16
-		if blocks > 0 {
-			cipher.NewCBCEncrypter(block, make([]byte, 16)).CryptBlocks(sealedData[:blocks], sealedData[:blocks])
+		blocks := len(item.data) / aes.BlockSize * aes.BlockSize
+		for offset := 0; offset < blocks; offset += aes.BlockSize {
+			block.Encrypt(sealedData[offset:offset+aes.BlockSize], sealedData[offset:offset+aes.BlockSize])
 		}
 		tailBytes += len(item.data) - blocks
 		return packets{
@@ -71,7 +70,7 @@ func packetize(pid uint16, header []byte, body []byte) [][]byte {
 	for len(data) > 0 {
 		packet := make([]byte, pesPacketSize)
 		packet[0] = 0x47
-		packet[1] = byte(pid>>8)&0x1f
+		packet[1] = byte(pid>>8) & 0x1f
 		packet[2] = byte(pid)
 		packet[3] = 0x10
 		payload := 4

@@ -197,7 +197,12 @@ func (manager *nativeDownloads) downloadBundle(ctx context.Context, media Provid
 					return "", errors.New("视频分片数量过多")
 				}
 				assets[file] = true
-				bundle.assets = append(bundle.assets, nativeDownloadAsset{address: resolved, name: file, data: data, key: key})
+				asset := nativeDownloadAsset{address: resolved, name: file, data: data, key: key}
+				// 阿里云私有加密分片没有标准 EXT-X-KEY，密钥由模块的 pesKey 下发。
+				if !key && len(media.PESKey) == 16 && extension == ".ts" {
+					asset.pesKey = append([]byte(nil), media.PESKey...)
+				}
+				bundle.assets = append(bundle.assets, asset)
 			}
 			return file, nil
 		}

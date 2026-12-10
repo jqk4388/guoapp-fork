@@ -10,8 +10,9 @@ import (
 )
 
 // 阿里云点播私有加密（AliyunVoDEncryption）的 TS 分片：TS 包头、PAT/PMT、PES 头都是明文，
-// 只有每个 PES 包的载荷按 AES-128-CBC（IV 全零、不去填充）加密；每个 PES 从 IV 重新开始，
-// 载荷末尾不足 16 字节的部分原样保留（Aliplayer 的 aliDecrypter.decryptSync 也是这样处理的）。
+// 只有每个 PES 包的载荷按 AES-128-ECB 加密（每个 16 字节块独立解密，没有 CBC 链），
+// 载荷末尾不足 16 字节的部分原样保留。用 CBC/IV=0 只会解对第一块，后续 AAC/H264 全是乱码，
+// 播放器会报 Error decoding audio 或 Could not open codec。
 // pesDecryptor 按包喂入，输出与输入逐字节等长，可以直接替换分片内容。
 
 const pesPacketSize = 188
@@ -22,7 +23,6 @@ type pesPiece struct {
 }
 
 type pesStream struct {
-	mode   cipher.BlockMode
 	tail   []byte // 当前 PES 尚未凑满 16 字节的密文
 	pieces []pesPiece
 	open   bool
@@ -111,7 +111,6 @@ func (d *pesDecryptor) feed(packet []byte) {
 			header := 9 + int(packet[payload+8])
 			if payload+header <= pesPacketSize {
 				stream.open = true
-				stream.mode = cipher.NewCBCDecrypter(d.block, make([]byte, aes.BlockSize))
 				stream.tail = stream.tail[:0]
 				d.out = append(d.out, packet[:payload+header]...)
 				d.payload(stream, packet[payload+header:])
@@ -139,7 +138,11 @@ func (d *pesDecryptor) payload(stream *pesStream, data []byte) {
 	}
 	if blocks > 0 {
 		plain := make([]byte, blocks)
-		stream.mode.CryptBlocks(plain, stream.tail[:blocks])
+		// 阿里云私有加密实际是逐块 AES-ECB：每个 16 字节块都独立用同一个密钥解密。
+		// 旧实现用 CBC/IV=0，只有第一块正确，音频从第二块起就是乱码。
+		for block := 0; block < blocks; block += aes.BlockSize {
+			d.block.Decrypt(plain[block:block+aes.BlockSize], stream.tail[block:block+aes.BlockSize])
+		}
 		offset := 0
 		for _, piece := range stream.pieces {
 			copy(d.out[piece.pos:piece.pos+piece.n], plain[offset:offset+piece.n])
