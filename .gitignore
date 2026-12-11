@@ -4,7 +4,7 @@
 build/
 dist/
 coverage/
-
+.workbuddy/*
 native/build/
 android/app/src/main/jniLibs/
 windows/runner/duanju_core.dll
