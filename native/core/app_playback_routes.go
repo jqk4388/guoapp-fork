@@ -32,6 +32,12 @@ func nativePlaybackChoices(media ProviderMedia, quality int) nativePlaybackChoic
 			continue
 		}
 		identity := option.URL + "\x00" + option.Referer + "\x00" + hex.EncodeToString(option.CENCKey) + "\x00" + hex.EncodeToString(option.HLSKey) + "\x00" + hex.EncodeToString(option.PESKey) + "\x00" + option.Playlist
+		if option.DRM != nil {
+			identity += "\x00" + option.DRM.Scheme + "\x00" + option.DRM.LicenseURL + "\x00" + hex.EncodeToString(option.DRM.DefaultKey())
+		}
+		for _, subtitle := range option.Subtitles {
+			identity += "\x00sub=" + subtitle.URL + ":" + subtitle.Language
+		}
 		if seen[identity] {
 			continue
 		}
@@ -93,6 +99,13 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 		Key: hex.EncodeToString(media.CENCKey), Quality: media.Quality, Qualities: choice.qualities,
 		RouteIndex: choice.index, RouteCount: len(choice.media), Session: hex.EncodeToString(tokenBytes),
 	}
+	if media.DRM != nil {
+		plan.DRM = nativeDRMOf(media.DRM)
+		plan.Player = "exoplayer"
+		if key := media.DRM.DefaultKey(); len(key) == 16 {
+			plan.Key = hex.EncodeToString(key)
+		}
+	}
 	if media.Credentials != nil && !media.Credentials.Expires.IsZero() {
 		if !time.Now().Before(media.Credentials.Expires) {
 			return nativePlan{}, errors.New("播放凭证已过期，请重新解析播放")
@@ -107,8 +120,14 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 		return nativePlan{}, err
 	}
 	plan.URL, choice.streamSession = stream.nativeOpen(choice.source, media)
-	if len(media.CENCKey) > 0 {
+	// nativeOpen 会为外挂字幕写回 ProxyURL，必须在它之后生成字幕清单。
+	plan.Subtitles = nativeSubtitlesOf(media.Subtitles)
+	if len(media.CENCKey) > 0 || media.DRM.HasClearKey() {
 		plan.DecryptedURL = plan.URL + "?decrypt=1"
+	}
+	if plan.DRM != nil {
+		plan.DRM.LicenseURL = stream.drmLicenseURL(choice.streamSession, media.DRM)
+		plan.DRM.CertificateURL = stream.drmCertificateURL(choice.streamSession, media.DRM)
 	}
 	choice.created = time.Now()
 	engine.registerPlayback(plan.Session, choice, stream)

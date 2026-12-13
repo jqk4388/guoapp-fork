@@ -17,9 +17,12 @@ import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -113,7 +116,9 @@ class ExoPlayerBridge(
                 val startMs = (call.argument<Number>("startMs")?.toLong() ?: 0L).coerceAtLeast(0L)
                 val play = call.argument<Boolean>("play") != false
                 val tag = call.argument<String>("tag")
-                instance.open(url, headers, startMs, play, tag)
+                val drm = call.argument<Map<*, *>>("drm")
+                val subtitles = call.argument<List<*>>("subtitles")
+                instance.open(url, headers, startMs, play, tag, drm, subtitles)
                 result.success(null)
             }
             "setNext" -> withInstance(call, result) { instance ->
@@ -123,8 +128,15 @@ class ExoPlayerBridge(
                 } else {
                     val headers = readHeaders(call.argument<Map<*, *>>("headers"))
                     val tag = call.argument<String>("tag")
-                    instance.setNext(url, headers, tag)
+                    val drm = call.argument<Map<*, *>>("drm")
+                    val subtitles = call.argument<List<*>>("subtitles")
+                    instance.setNext(url, headers, tag, drm, subtitles)
                 }
+                result.success(null)
+            }
+            "setSubtitle" -> withInstance(call, result) { instance ->
+                val index = call.argument<Number>("index")?.toInt() ?: -1
+                instance.selectTextTrack(index)
                 result.success(null)
             }
             "clearNext" -> withInstance(call, result) { instance ->
@@ -315,6 +327,8 @@ private class ExoPlayerInstance(
     private var lastVideoHeight = 0
     private var lastVideoRotation = 0
     private var currentTag: String? = null
+    // onTracksChanged 收集的文本轨（内嵌 + 外挂），按上报顺序与 Dart 侧索引对应。
+    private var textTrackGroups: List<Pair<TrackGroup, Int>> = emptyList()
     private var hasPlayableVideoTrack = false
     private var unsupportedVideoReported = false
     private var videoFrameObserved = false
@@ -385,11 +399,20 @@ private class ExoPlayerInstance(
         player.addListener(this)
     }
 
-    fun open(url: String, headers: Map<String, String>, startMs: Long, play: Boolean, tag: String?) {
+    fun open(
+        url: String,
+        headers: Map<String, String>,
+        startMs: Long,
+        play: Boolean,
+        tag: String?,
+        drm: Map<*, *>? = null,
+        subtitles: List<*>? = null,
+    ) {
         if (disposed) return
         applyHeaders(headers)
         resetVideoTrackState()
         surfaceHost?.resetCrop()
+        textTrackGroups = emptyList()
         lastPositionMs = -1L
         lastBufferedMs = -1L
         lastDurationMs = -1L
@@ -397,7 +420,7 @@ private class ExoPlayerInstance(
         lastVideoHeight = 0
         lastVideoRotation = 0
         currentTag = tag
-        val item = buildMediaItem(url, tag)
+        val item = buildMediaItem(url, tag, drm, subtitles)
         player.setMediaItem(item, startMs)
         player.playWhenReady = play
         player.prepare()
@@ -416,7 +439,13 @@ private class ExoPlayerInstance(
         updateProgressPolling()
     }
 
-    fun setNext(url: String, headers: Map<String, String>, tag: String?) {
+    fun setNext(
+        url: String,
+        headers: Map<String, String>,
+        tag: String?,
+        drm: Map<*, *>? = null,
+        subtitles: List<*>? = null,
+    ) {
         if (disposed || player.mediaItemCount == 0) return
         applyHeaders(headers)
         val currentIndex = player.currentMediaItemIndex
@@ -424,7 +453,7 @@ private class ExoPlayerInstance(
         while (player.mediaItemCount > nextIndex) {
             player.removeMediaItem(player.mediaItemCount - 1)
         }
-        player.addMediaItem(buildMediaItem(url, tag))
+        player.addMediaItem(buildMediaItem(url, tag, drm, subtitles))
     }
 
     fun clearNext() {
@@ -590,13 +619,94 @@ private class ExoPlayerInstance(
         }
     }
 
-    private fun buildMediaItem(url: String, tag: String?): MediaItem {
+    private fun buildMediaItem(
+        url: String,
+        tag: String?,
+        drm: Map<*, *>?,
+        subtitles: List<*>?,
+    ): MediaItem {
         val uri = if (url.startsWith("/")) Uri.fromFile(File(url)) else Uri.parse(url)
         val builder = MediaItem.Builder().setUri(uri)
         if (!tag.isNullOrEmpty()) {
             builder.setMediaId(tag)
         }
+
+        // 外挂字幕：label 回填字幕 URI，Dart 侧据此反查文本轨索引。
+        val configurations = ArrayList<MediaItem.SubtitleConfiguration>()
+        subtitles?.forEach { raw ->
+            val item = raw as? Map<*, *> ?: return@forEach
+            val subtitleUrl = item["url"]?.toString().orEmpty()
+            if (subtitleUrl.isEmpty()) return@forEach
+            val configured =
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
+                    .setMimeType(subtitleMimeType(item["mimeType"]?.toString(), subtitleUrl))
+                    .setLabel(subtitleUrl)
+            val language = item["language"]?.toString()
+            if (!language.isNullOrEmpty()) configured.setLanguage(language)
+            if (item["default"] == true) {
+                configured.setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            }
+            configurations.add(configured.build())
+        }
+        if (configurations.isNotEmpty()) {
+            builder.setSubtitleConfigurations(configurations)
+        }
+
+        // license-based DRM：licenseUrl 已由 core 换成本机回环代理地址，
+        // 原生播放器只访问 127.0.0.1，取不到站点 Cookie / ExpressPlayToken。
+        if (drm != null) {
+            val licenseUrl = drm["licenseUrl"]?.toString().orEmpty()
+            if (licenseUrl.isNotEmpty()) {
+                val uuid = when (drm["scheme"]?.toString()) {
+                    "playready" -> C.PLAYREADY_UUID
+                    else -> C.WIDEVINE_UUID
+                }
+                val drmBuilder = MediaItem.DrmConfiguration.Builder(uuid)
+                    .setLicenseUri(licenseUrl)
+                val licenseHeaders = HashMap<String, String>()
+                (drm["licenseHeaders"] as? Map<*, *>)?.forEach { (key, value) ->
+                    if (key != null && value != null) {
+                        licenseHeaders[key.toString()] = value.toString()
+                    }
+                }
+                if (licenseHeaders.isNotEmpty()) {
+                    drmBuilder.setLicenseRequestHeaders(licenseHeaders)
+                }
+                if (drm["multiSession"] == true) drmBuilder.setMultiSession(true)
+                if (drm["forceDefaultLicenseUri"] == true) {
+                    drmBuilder.setForceDefaultLicenseUri(true)
+                }
+                builder.setDrmConfiguration(drmBuilder.build())
+            }
+        }
         return builder.build()
+    }
+
+    private fun subtitleMimeType(mime: String?, url: String): String {
+        if (!mime.isNullOrEmpty()) return mime
+        val lower = url.lowercase()
+        return when {
+            lower.contains(".srt") -> MimeTypes.APPLICATION_SUBRIP
+            lower.contains(".ttml") -> MimeTypes.APPLICATION_TTML
+            else -> MimeTypes.TEXT_VTT
+        }
+    }
+
+    /** index: -1 关闭文本轨，-2 恢复播放器默认，>=0 选中第 index 条文本轨。 */
+    fun selectTextTrack(index: Int) {
+        if (disposed) return
+        val builder = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        when {
+            index == -2 -> Unit // 清除 override，交回 DefaultTrackSelector 自动选择
+            index < 0 -> builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            index < textTrackGroups.size -> {
+                val (group, trackIndex) = textTrackGroups[index]
+                builder.setOverrideForType(TrackSelectionOverride(group, trackIndex))
+            }
+        }
+        player.trackSelectionParameters = builder.build()
     }
 
     private fun shouldPollProgress(): Boolean {
@@ -797,6 +907,8 @@ private class ExoPlayerInstance(
         var hasPlayableVideo = false
         var hasAudio = false
         val unsupportedVideoCodecs = LinkedHashSet<String>()
+        val textTracks = ArrayList<Map<String, Any?>>()
+        val collectedGroups = ArrayList<Pair<TrackGroup, Int>>()
         for (group in tracks.groups) {
             when (group.type) {
                 C.TRACK_TYPE_VIDEO -> {
@@ -817,8 +929,23 @@ private class ExoPlayerInstance(
                         hasAudio = true
                     }
                 }
+                C.TRACK_TYPE_TEXT -> {
+                    for (i in 0 until group.length) {
+                        collectedGroups.add(Pair(group.mediaTrackGroup, i))
+                        val format = group.getTrackFormat(i)
+                        textTracks.add(
+                            mapOf(
+                                "label" to (format.label ?: ""),
+                                "language" to (format.language ?: ""),
+                                "mimeType" to (format.sampleMimeType ?: ""),
+                                "selected" to group.isTrackSelected(i),
+                            ),
+                        )
+                    }
+                }
             }
         }
+        textTrackGroups = collectedGroups
         hasPlayableVideoTrack = hasPlayableVideo
         if (hasAnyVideo && !hasPlayableVideo) {
             cancelFirstFrameWatchdog()
@@ -839,6 +966,7 @@ private class ExoPlayerInstance(
                 "type" to "tracks",
                 "hasVideo" to hasPlayableVideo,
                 "hasAudio" to hasAudio,
+                "textTracks" to textTracks,
             ),
         )
         emitVideoSize(player.videoSize)

@@ -58,15 +58,25 @@ class PlaybackHandle {
         preferences.androidEngine == AndroidPlayerEngine.exoplayer;
     final Player main;
     final Player? standby;
+    final Player Function()? nativeUpgrade;
     if (useExoPlayer) {
       main = _exoPlayer(
         software: decoder == TelevisionDecoder.software,
         lowMemory: television,
       );
       standby = null;
+      nativeUpgrade = null;
     } else {
       main = _mpv(decoder);
       standby = preopen && !Platform.isIOS ? _mpv(decoder) : null;
+      // Android 上若用户选了 mpv，遇到 license-based DRM 片源时主动切到 ExoPlayer。
+      // 电视端与 iOS 不参与本轮 DRM 支持。
+      nativeUpgrade = Platform.isAndroid && !television
+          ? () => _exoPlayer(
+                software: decoder == TelevisionDecoder.software,
+                lowMemory: television,
+              )
+          : null;
     }
     session = PlaybackSession(
       repository: repository,
@@ -75,6 +85,7 @@ class PlaybackHandle {
       player: main,
       standby: standby,
       nativeFallback: useExoPlayer ? () => _mpv(decoder) : null,
+      nativeUpgrade: nativeUpgrade,
       index: index,
       position: position,
       autoplay: autoplay,

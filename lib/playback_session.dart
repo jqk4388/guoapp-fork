@@ -20,6 +20,7 @@ import 'playback_loader.dart';
 import 'playback_preferences.dart';
 import 'playback_preloader.dart';
 import 'playback_recovery.dart';
+import 'subtitle_controller.dart';
 
 final _mpvHardwareLog = RegExp(
   r'hwdec|videotoolbox|hardware decod|software decoding|CVOpenGLESTexture',
@@ -81,6 +82,7 @@ class PlaybackSession extends ChangeNotifier {
     required this._player,
     this._standby,
     this._nativeFallback,
+    this._nativeUpgrade,
     required int index,
     double position = 0,
     bool autoplay = true,
@@ -101,6 +103,7 @@ class PlaybackSession extends ChangeNotifier {
       ..setEnabled(_danmakuEnabled)
       ..setMergeWindow(preferences.danmakuMerge)
       ..setBlockedWords(preferences.danmakuWords);
+    subtitles.addListener(notifyListeners);
     store.addListener(_accessChanged);
     store.addListener(_syncDanmakuOptions);
     store.addListener(_syncMedia);
@@ -183,6 +186,7 @@ class PlaybackSession extends ChangeNotifier {
       for (final changes in [stream.duration, stream.rate])
         changes.listen((_) => _sync()),
       stream.tracks.listen((tracks) {
+        subtitles.setEmbeddedTracks(tracks.subtitle);
         final next = _hasVideoTrack(tracks)
             ? false
             : audioOnly(tracks)
@@ -314,7 +318,11 @@ class PlaybackSession extends ChangeNotifier {
   Player _player;
   Player? _standby;
   final Player Function()? _nativeFallback;
+  /// Android 上从 mpv 主动升级到 ExoPlayer 的构造器（license-based DRM 片源需要）。
+  final Player Function()? _nativeUpgrade;
   bool _engineFellBack = false;
+  /// 全平台字幕控制器：内嵌轨 + 外挂轨统一选择。
+  final SubtitleController subtitles = SubtitleController();
   late final DanmakuController danmaku;
   late final PlaybackLoader _loader;
   late final PlaybackPreloader _preloader;
@@ -386,12 +394,34 @@ class PlaybackSession extends ChangeNotifier {
   };
 
   bool get _canFallbackEngine =>
-      !_engineFellBack && _nativeFallback != null && _queuePlayer != null;
+      !_engineFellBack &&
+      _nativeFallback != null &&
+      _queuePlayer != null &&
+      // DRM 片源回退到 mpv 一定播不了，改为报错重试而不是白切一次。
+      !(_plan?.hasDRM ?? false);
 
   String _mediaUrl(Player target, PlaybackPlan plan) =>
       target.platform is SeamlessQueuePlayer && target.platform is! NativePlayer
       ? plan.decryptedOrRawUrl
       : plan.url;
+
+  /// 把 DRM / 外挂字幕配置塞进 Media.extras，由 AndroidExoPlayer.open 转发给原生层。
+  Map<String, Object?> _mediaExtras(PlaybackPlan plan, int index) => {
+    'tag': 'ep:$index:${++_queueSequence}',
+    if (plan.drm != null) 'drm': plan.drm!.toJson(),
+    if (plan.subtitles.isNotEmpty)
+      'subtitles': plan.subtitles.map((item) => item.toJson()).toList(),
+  };
+
+  bool get _needsDRMEngineUpgrade =>
+      _nativeUpgrade != null &&
+      !_engineFellBack &&
+      player.platform is! AndroidExoPlayer;
+
+  /// 供播放设置面板调用：切换字幕（关闭 / 自动 / 内嵌轨 / 外挂轨）。
+  Future<void> selectSubtitle(SubtitleChoice choice) =>
+      subtitles.select(choice, player);
+
   double _openedAt = 0;
   double _speed = 1;
   int _quality = 0;
@@ -1216,6 +1246,13 @@ class PlaybackSession extends ChangeNotifier {
           return;
         }
         if (plan.url.isEmpty) throw AppFailure(tr('站源未返回播放地址，请重试'));
+        subtitles.setPlan(plan);
+        // license-based DRM 需要 Android Media3 的 DrmConfiguration；
+        // 当前是 mpv 时主动换成 ExoPlayer，并由切换流程自己完成打开。
+        if (plan.hasDRM && _needsDRMEngineUpgrade) {
+          await _activateDRMEngine(plan, position, index);
+          return;
+        }
         await _configure(player, plan);
         await _limitCache(player, !_engaged);
         await _selectAudio(player, true);
@@ -1234,7 +1271,7 @@ class PlaybackSession extends ChangeNotifier {
             start: position > 0
                 ? Duration(milliseconds: (position * 1000).round())
                 : null,
-            extras: {'tag': 'ep:$index:${++_queueSequence}'},
+            extras: _mediaExtras(plan, index),
           ),
           play: startPlaying,
         );
@@ -1252,6 +1289,7 @@ class PlaybackSession extends ChangeNotifier {
         _notify();
         danmaku.setPlan(plan);
         _syncDanmaku();
+        await subtitles.reapply(player);
       });
     } catch (error) {
       if (_current(ticket)) {
@@ -1369,6 +1407,10 @@ class PlaybackSession extends ChangeNotifier {
                     _mediaUrl(player, plan),
                     headers: plan.headers,
                     tag: tag,
+                    drm: plan.drm?.toJson(),
+                    subtitles: plan.subtitles.isEmpty
+                        ? null
+                        : plan.subtitles.map((item) => item.toJson()).toList(),
                   ))
             .then((_) {
               if (queue is IOSMpvQueuePlayer && _queuedTag == tag) {
@@ -1573,6 +1615,77 @@ class PlaybackSession extends ChangeNotifier {
     await platform.setProperty('aid', enabled ? 'auto' : 'no');
   }
 
+  /// DRM 片源需要 Android Media3 的 DrmConfiguration，mpv 无法解密。
+  /// 主动把主播放器从 mpv 换成 ExoPlayer，用同一个 plan 直接打开，
+  /// 并锁定后续引擎回退（回退到 mpv 一定播不了）。
+  Future<void> _activateDRMEngine(
+    PlaybackPlan plan,
+    double position,
+    int index,
+  ) async {
+    final create = _nativeUpgrade;
+    if (_closed || create == null || _queuePlayer == null) return;
+    final switchTicket = ++_generation;
+    _engineFellBack = true;
+    _acceptErrors = false;
+    _pendingError = false;
+    _errorTimer?.cancel();
+    final previous = _player;
+    _diary('[Play] 片源需要 license-based DRM，改用 ExoPlayer 播放');
+    _dropQueuedNext();
+    _dropStandby();
+    final next = create();
+    _player = next;
+    _bind();
+    subtitles.setPlan(plan);
+    _notify();
+    var failed = false;
+    try {
+      await next.setVolume(_unmutedVolume);
+      if (!_current(switchTicket)) return;
+      await _configure(next, plan);
+      if (!_current(switchTicket)) return;
+      await _limitCache(next, !_engaged);
+      if (!_current(switchTicket)) return;
+      await _selectAudio(next, true);
+      if (!_current(switchTicket)) return;
+      _plan = plan;
+      _acceptErrors = true;
+      await next.open(
+        Media(
+          _mediaUrl(next, plan),
+          httpHeaders: plan.headers,
+          start: position > 0
+              ? Duration(milliseconds: (position * 1000).round())
+              : null,
+          extras: _mediaExtras(plan, index),
+        ),
+        play: _foreground && _playIntent,
+      );
+      if (!_current(switchTicket)) return;
+      _openedIndex = index;
+      _health.reset();
+      await _setRate(_rate);
+      if (!_current(switchTicket)) return;
+      _loading = false;
+      danmaku.setPlan(plan);
+      _syncDanmaku();
+      await subtitles.reapply(next);
+    } catch (_) {
+      failed = true;
+      if (_current(switchTicket)) {
+        _acceptErrors = true;
+        _syncHealthTimer();
+        _queueRecovery('drm_engine_upgrade');
+      }
+    } finally {
+      unawaited(previous.dispose().catchError((Object _) {}));
+    }
+    if (failed || !_current(switchTicket)) return;
+    _acceptErrors = true;
+    _notify();
+  }
+
   Future<void> _fallbackEngine(String reason) async {
     final create = _nativeFallback;
     if (_closed || _engineFellBack || create == null || _queuePlayer == null) {
@@ -1609,6 +1722,7 @@ class PlaybackSession extends ChangeNotifier {
             start: position > 0
                 ? Duration(milliseconds: (position * 1000).round())
                 : null,
+            extras: _mediaExtras(plan, _index),
           ),
           play: _foreground && _playIntent,
         );
@@ -1788,7 +1902,7 @@ class PlaybackSession extends ChangeNotifier {
           start: position > 0
               ? Duration(milliseconds: (position * 1000).round())
               : null,
-          extras: {'tag': 'ep:$_index:${++_queueSequence}'},
+          extras: _mediaExtras(plan, _index),
         ),
         play: _foreground && _playIntent,
       );
@@ -2217,6 +2331,7 @@ class PlaybackSession extends ChangeNotifier {
   @override
   void dispose() {
     if (_disposal != null) return;
+    subtitles.removeListener(notifyListeners);
     _disposal = _disposeSession();
     unawaited(_disposal);
     super.dispose();

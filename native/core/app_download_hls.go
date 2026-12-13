@@ -180,6 +180,11 @@ func (manager *nativeDownloads) downloadBundle(ctx context.Context, media Provid
 					return "", errors.New("内嵌视频密钥无效")
 				}
 			} else if !IsProviderHTTPMediaURL(resolved) {
+				if key && media.DRM != nil {
+					// license-based DRM 的 skd:// 密钥 URI 不是可下载资源。
+					// L1 Widevine 密钥不出 TEE，没有明文内容密钥时只能本机播放。
+					return "", errors.New("该视频受 license-based DRM 保护且没有可导出的明文内容密钥，暂不能离线下载；请在线播放或投屏")
+				}
 				return "", errors.New("分片地址不支持下载")
 			}
 			extension := strings.ToLower(path.Ext(relative.Path))
@@ -217,10 +222,12 @@ func (manager *nativeDownloads) downloadBundle(ctx context.Context, media Provid
 			if key {
 				attributes := nativeHLSAttributes(text)
 				if method := attributes["METHOD"]; method != "AES-128" && method != "NONE" {
-					return "", errors.New("暂不支持离线保存该视频的加密方式")
+					// 不再「一刀切禁止 DRM 下载」：只有站源交出明文内容密钥时才能离线保存；
+					// L1 Widevine 拿不到密钥，给出可操作的提示而不是笼统的「不支持」。
+					return "", errors.New("该视频受 license-based DRM 保护且没有可导出的明文内容密钥，暂不能离线下载；请在线播放或投屏")
 				}
 				if format := attributes["KEYFORMAT"]; format != "" && format != "identity" {
-					return "", errors.New("该视频需要源站授权，暂不支持离线保存")
+					return "", errors.New("该视频需要源站授权且没有可导出的明文内容密钥，暂不能离线下载；请在线播放或投屏")
 				}
 			}
 			if text != "" && !strings.HasPrefix(text, "#") {

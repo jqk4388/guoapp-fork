@@ -95,6 +95,10 @@ class IOSMpvQueuePlayer extends NativePlayer implements SeamlessQueuePlayer {
         tag: tag,
         key: plan.decryptionKey,
         local: plan.local,
+        drm: plan.drm?.toJson(),
+        subtitles: plan.subtitles.isEmpty
+            ? null
+            : plan.subtitles.map((item) => item.toJson()).toList(),
       );
 
   @override
@@ -102,7 +106,15 @@ class IOSMpvQueuePlayer extends NativePlayer implements SeamlessQueuePlayer {
     String url, {
     Map<String, String> headers = const {},
     required String tag,
-  }) => _enqueue(url, headers: headers, tag: tag);
+    Map<String, Object?>? drm,
+    List<Map<String, Object?>>? subtitles,
+  }) => _enqueue(
+    url,
+    headers: headers,
+    tag: tag,
+    drm: drm,
+    subtitles: subtitles,
+  );
 
   static String _quote(String value) => '%${utf8.encode(value).length}%$value';
 
@@ -112,6 +124,8 @@ class IOSMpvQueuePlayer extends NativePlayer implements SeamlessQueuePlayer {
     required String tag,
     String key = '',
     bool local = false,
+    Map<String, Object?>? drm,
+    List<Map<String, Object?>>? subtitles,
   }) => NativePlayer.lock.synchronized(() async {
     await waitForPlayerInitialization;
     await waitForVideoControllerInitializationIfAttached;
@@ -127,7 +141,15 @@ class IOSMpvQueuePlayer extends NativePlayer implements SeamlessQueuePlayer {
         !currentLavf.contains('decryption_key') &&
         currentHeaders.isEmpty;
     await setProperty('prefetch-playlist', canPrefetch ? 'yes' : 'no');
-    final media = Media(url, httpHeaders: headers, extras: {'tag': tag});
+    final media = Media(
+      url,
+      httpHeaders: headers,
+      extras: {
+        'tag': tag,
+        'drm': ?drm,
+        'subtitles': ?subtitles,
+      },
+    );
     final lavf = [
       'seg_max_retry=3',
       'strict=experimental',

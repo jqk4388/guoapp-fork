@@ -138,6 +138,30 @@ type jsCredentials struct {
 	OmitFetchMetadata bool `json:"omitFetchMetadata"`
 }
 
+// jsDRM 是 resolveMedia 可返回的 license-based DRM 配置。
+// ContentKeys 的值用 Base64 字符串（goja 会把 JSON 字符串解成 []byte）。
+type jsDRM struct {
+	Scheme                 string            `json:"scheme"`
+	LicenseURL             string            `json:"licenseUrl"`
+	CertificateURL         string            `json:"certificateUrl"`
+	ContentID              string            `json:"contentId"`
+	LicenseHeaders         map[string]string `json:"licenseHeaders"`
+	RequestMode            string            `json:"requestMode"`
+	MultiSession           bool              `json:"multiSession"`
+	ForceDefaultLicenseURI bool              `json:"forceDefaultLicenseUri"`
+	ContentKeys            map[string][]byte `json:"contentKeys"`
+}
+
+type jsSubtitle struct {
+	URL      string            `json:"url"`
+	Label    string            `json:"label"`
+	Language string            `json:"language"`
+	MIMEType string            `json:"mimeType"`
+	Default  bool              `json:"default"`
+	Forced   bool              `json:"forced"`
+	Headers  map[string]string `json:"headers"`
+}
+
 type jsMedia struct {
 	Credentials *jsCredentials `json:"credentials"`
 	URL         string         `json:"url"`
@@ -146,14 +170,97 @@ type jsMedia struct {
 	HLSKey      []byte         `json:"hlsKey"`
 	CENCKey     []byte         `json:"cencKey"`
 	PESKey      []byte         `json:"pesKey"`
+	DRM         *jsDRM         `json:"drm"`
+	Subtitles   []jsSubtitle   `json:"subtitles"`
 	Quality     int            `json:"quality"`
 	DurationMS  int64          `json:"durationMs"`
 	Variants    []jsMedia      `json:"variants"`
 }
 
+func (drm *jsDRM) providerDRM() (*MediaDRM, error) {
+	if drm == nil {
+		return nil, nil
+	}
+	converted := &MediaDRM{
+		Scheme:                 drm.Scheme,
+		LicenseURL:             drm.LicenseURL,
+		CertificateURL:         drm.CertificateURL,
+		ContentID:              drm.ContentID,
+		LicenseHeaders:         drm.LicenseHeaders,
+		RequestMode:            drm.RequestMode,
+		MultiSession:           drm.MultiSession,
+		ForceDefaultLicenseURI: drm.ForceDefaultLicenseURI,
+		ContentKeys:            map[string][]byte{},
+	}
+	for kid, key := range drm.ContentKeys {
+		converted.ContentKeys[NormalizeKID(kid)] = key
+	}
+	if err := converted.Validate(); err != nil {
+		return nil, err
+	}
+	return converted, nil
+}
+
+func moduleDRM(drm *MediaDRM) *jsDRM {
+	if drm == nil {
+		return nil
+	}
+	return &jsDRM{
+		Scheme:                 drm.Scheme,
+		LicenseURL:             drm.licenseURLForPlayer(),
+		CertificateURL:         drm.certificateURLForPlayer(),
+		ContentID:              drm.ContentID,
+		LicenseHeaders:         drm.LicenseHeaders,
+		RequestMode:            drm.RequestMode,
+		MultiSession:           drm.MultiSession,
+		ForceDefaultLicenseURI: drm.ForceDefaultLicenseURI,
+		ContentKeys:            drm.ContentKeys,
+	}
+}
+
+func providerSubtitles(list []jsSubtitle) ([]MediaSubtitle, error) {
+	if len(list) == 0 {
+		return nil, nil
+	}
+	out := make([]MediaSubtitle, 0, len(list))
+	for _, item := range list {
+		converted := MediaSubtitle{
+			URL: item.URL, Label: item.Label, Language: item.Language,
+			MIMEType: item.MIMEType, Default: item.Default, Forced: item.Forced,
+			Headers: item.Headers,
+		}
+		if err := converted.Validate(); err != nil {
+			return nil, err
+		}
+		out = append(out, converted)
+	}
+	return out, nil
+}
+
+func moduleSubtitles(list []MediaSubtitle) []jsSubtitle {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]jsSubtitle, 0, len(list))
+	for _, item := range list {
+		out = append(out, jsSubtitle{
+			URL: item.URL, Label: item.Label, Language: item.Language,
+			MIMEType: item.MIMEType, Default: item.Default, Forced: item.Forced,
+			Headers: item.Headers,
+		})
+	}
+	return out
+}
+
 func (media jsMedia) providerMedia() ProviderMedia {
 	converted := ProviderMedia{URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
 		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, Duration: time.Duration(media.DurationMS) * time.Millisecond}
+	if drm, err := media.DRM.providerDRM(); err == nil {
+		converted.DRM = drm
+	}
+	if subtitles, err := providerSubtitles(media.Subtitles); err == nil {
+		converted.Subtitles = subtitles
+	}
 	if credentials := media.Credentials; credentials != nil {
 		converted.Credentials = &MediaCredentials{Cookie: credentials.Cookie, Origin: credentials.Origin,
 			Referer: credentials.Referer, UserAgent: credentials.UserAgent, OmitFetchMetadata: credentials.OmitFetchMetadata}
@@ -169,7 +276,8 @@ func (media jsMedia) providerMedia() ProviderMedia {
 
 func moduleMedia(media ProviderMedia) jsMedia {
 	converted := jsMedia{URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
-		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, DurationMS: media.Duration.Milliseconds()}
+		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, DurationMS: media.Duration.Milliseconds(),
+		DRM: moduleDRM(media.DRM), Subtitles: moduleSubtitles(media.Subtitles)}
 	if credentials := media.Credentials; credentials != nil {
 		converted.Credentials = &jsCredentials{Cookie: credentials.Cookie, Origin: credentials.Origin,
 			Referer: credentials.Referer, UserAgent: credentials.UserAgent, OmitFetchMetadata: credentials.OmitFetchMetadata}
@@ -267,7 +375,29 @@ func (p *jsProvider) ResolveMedia(ctx context.Context, task Task) (ProviderMedia
 	if err := p.call(ctx, "resolveMedia", &media, task); err != nil {
 		return ProviderMedia{}, err
 	}
+	if err := media.validate(); err != nil {
+		return ProviderMedia{}, err
+	}
 	return media.providerMedia(), nil
+}
+
+func (media jsMedia) validate() error {
+	if drm, err := media.DRM.providerDRM(); err != nil {
+		return err
+	} else if drm != nil {
+		if len(media.HLSKey) > 0 || len(media.CENCKey) > 0 || len(media.PESKey) > 0 {
+			return errors.New("drm 与 hlsKey/cencKey/pesKey 不能同时使用")
+		}
+	}
+	if _, err := providerSubtitles(media.Subtitles); err != nil {
+		return err
+	}
+	for _, variant := range media.Variants {
+		if err := variant.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *jsProvider) call(ctx context.Context, function string, result any, arguments ...any) error {
@@ -462,6 +592,9 @@ func (p *jsProvider) hostObject(instance *jsInstance) *goja.Object {
 		},
 		"fetchPlaylist": func(request jsPlaylistRequest) (jsPlaylist, error) {
 			return p.fetchPlaylist(instance.ctx, request)
+		},
+		"mediaCapabilities": func() map[string]any {
+			return p.host.MediaCapabilities()
 		},
 		"exclusive": func(call goja.FunctionCall) goja.Value {
 			critical, ok := goja.AssertFunction(call.Argument(0))

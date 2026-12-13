@@ -404,6 +404,105 @@ class CatalogPage {
   );
 }
 
+/// license-based DRM 配置，对应 core 的 nativePlan.drm。
+/// licenseUrl 是本机回环代理地址，播放器只向 127.0.0.1 发起许可证挑战。
+class PlaybackDRM {
+  const PlaybackDRM({
+    required this.scheme,
+    required this.licenseUrl,
+    this.certificateUrl = '',
+    this.contentId = '',
+    this.licenseHeaders = const {},
+    this.requestMode = '',
+    this.multiSession = false,
+    this.clearContentKey = '',
+    this.hasClearKey = false,
+  });
+  final String scheme;
+  final String licenseUrl;
+  final String certificateUrl;
+  final String contentId;
+  final Map<String, String> licenseHeaders;
+  final String requestMode;
+  final bool multiSession;
+  final String clearContentKey;
+  final bool hasClearKey;
+
+  factory PlaybackDRM.fromJson(Map<String, dynamic> json) => PlaybackDRM(
+    scheme: json['scheme'] as String? ?? '',
+    licenseUrl: json['licenseUrl'] as String? ?? '',
+    certificateUrl: json['certificateUrl'] as String? ?? '',
+    contentId: json['contentId'] as String? ?? '',
+    licenseHeaders: (json['licenseHeaders'] as Map? ?? {}).map(
+      (key, value) => MapEntry(key.toString(), value.toString()),
+    ),
+    requestMode: json['requestMode'] as String? ?? '',
+    multiSession: json['multiSession'] == true,
+    clearContentKey: json['clearContentKey'] as String? ?? '',
+    hasClearKey: json['hasClearKey'] == true,
+  );
+
+  Map<String, Object?> toJson() => {
+    'scheme': scheme,
+    'licenseUrl': licenseUrl,
+    if (certificateUrl.isNotEmpty) 'certificateUrl': certificateUrl,
+    if (contentId.isNotEmpty) 'contentId': contentId,
+    if (licenseHeaders.isNotEmpty) 'licenseHeaders': licenseHeaders,
+    if (requestMode.isNotEmpty) 'requestMode': requestMode,
+    if (multiSession) 'multiSession': true,
+    'hasClearKey': hasClearKey,
+  };
+}
+
+/// 模块显式给出的外挂字幕，对应 core 的 nativePlan.subtitles。
+class PlaybackSubtitle {
+  const PlaybackSubtitle({
+    required this.url,
+    this.label = '',
+    this.language = '',
+    this.mimeType = '',
+    this.isDefault = false,
+    this.forced = false,
+    this.headers = const {},
+    this.proxyUrl = '',
+  });
+  final String url;
+  final String label;
+  final String language;
+  final String mimeType;
+  final bool isDefault;
+  final bool forced;
+  final Map<String, String> headers;
+  final String proxyUrl;
+
+  String get effectiveUrl => proxyUrl.isNotEmpty ? proxyUrl : url;
+
+  factory PlaybackSubtitle.fromJson(Map<String, dynamic> json) =>
+      PlaybackSubtitle(
+        url: json['url'] as String? ?? '',
+        label: json['label'] as String? ?? '',
+        language: json['language'] as String? ?? '',
+        mimeType: json['mimeType'] as String? ?? '',
+        isDefault: json['default'] == true,
+        forced: json['forced'] == true,
+        headers: (json['headers'] as Map? ?? {}).map(
+          (key, value) => MapEntry(key.toString(), value.toString()),
+        ),
+        proxyUrl: json['proxyUrl'] as String? ?? '',
+      );
+
+  Map<String, Object?> toJson() => {
+    'url': url,
+    if (label.isNotEmpty) 'label': label,
+    if (language.isNotEmpty) 'language': language,
+    if (mimeType.isNotEmpty) 'mimeType': mimeType,
+    if (isDefault) 'default': true,
+    if (forced) 'forced': true,
+    if (headers.isNotEmpty) 'headers': headers,
+    if (proxyUrl.isNotEmpty) 'proxyUrl': proxyUrl,
+  };
+}
+
 class PlaybackPlan {
   const PlaybackPlan({
     required this.url,
@@ -420,6 +519,9 @@ class PlaybackPlan {
     this.routeIndex = 0,
     this.routeCount = 1,
     this.local = false,
+    this.drm,
+    this.subtitles = const [],
+    this.player = '',
   });
   final String url;
   final String decryptedUrl;
@@ -435,9 +537,17 @@ class PlaybackPlan {
   final int routeIndex;
   final int routeCount;
   final bool local;
+  final PlaybackDRM? drm;
+  final List<PlaybackSubtitle> subtitles;
+  final String player;
   bool get hasDanmaku => session.isNotEmpty && danmakuId.isNotEmpty;
   bool get hasAlternative => session.isNotEmpty && routeIndex + 1 < routeCount;
   String get decryptedOrRawUrl => decryptedUrl.isNotEmpty ? decryptedUrl : url;
+  bool get hasDRM => drm != null;
+  bool get requiresExoPlayer => player == 'exoplayer' || hasDRM;
+  /// 有明文导出地址即可下载/投屏；L1 Widevine 拿不到明文密钥时为空。
+  bool get canExportClear => decryptedUrl.isNotEmpty;
+  bool get drmBlocksExport => hasDRM && !canExportClear;
   factory PlaybackPlan.fromJson(Map<String, dynamic> json) => PlaybackPlan(
     url: json['url'] as String? ?? '',
     decryptedUrl: json['decryptedUrl'] as String? ?? '',
@@ -458,6 +568,17 @@ class PlaybackPlan {
     routeCount: intValue(json['routeCount']) > 0
         ? intValue(json['routeCount'])
         : 1,
+    drm: json['drm'] is Map
+        ? PlaybackDRM.fromJson(Map<String, dynamic>.from(json['drm'] as Map))
+        : null,
+    subtitles: (json['subtitles'] as List? ?? [])
+        .whereType<Map>()
+        .map(
+          (item) =>
+              PlaybackSubtitle.fromJson(Map<String, dynamic>.from(item)),
+        )
+        .toList(),
+    player: json['player'] as String? ?? '',
   );
 }
 

@@ -12,11 +12,26 @@ abstract class SeamlessQueuePlayer {
     String url, {
     Map<String, String> headers = const {},
     required String tag,
+    Map<String, Object?>? drm,
+    List<Map<String, Object?>>? subtitles,
   });
   Future<void> clearNextItem();
   Future<bool> advanceNextItem({bool play = true});
   Future<int?> networkSpeedBytesPerSecond();
   Future<Map<String, Object?>?> videoDiagnostics();
+}
+
+class _TextTrack {
+  const _TextTrack({
+    required this.index,
+    required this.label,
+    required this.language,
+    required this.mimeType,
+  });
+  final int index;
+  final String label;
+  final String language;
+  final String mimeType;
 }
 
 class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
@@ -57,6 +72,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       StreamController<({String tag, bool auto})>.broadcast();
 
   int? _id;
+  final _textTracks = <_TextTrack>[];
+  String? _pendingSubtitleUri;
   bool _useSurfaceView = false;
   bool _disposed = false;
   bool _ready = false;
@@ -228,6 +245,31 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       case 'tracks':
         final hasVideo = event['hasVideo'] == true;
         final hasAudio = event['hasAudio'] == true;
+        _textTracks
+          ..clear()
+          ..addAll(
+            (event['textTracks'] as List? ?? []).asMap().entries
+                .where((entry) => entry.value is Map)
+                .map((entry) {
+              final item = Map<String, Object?>.from(entry.value as Map);
+              return _TextTrack(
+                index: entry.key,
+                label: item['label']?.toString() ?? '',
+                language: item['language']?.toString() ?? '',
+                mimeType: item['mimeType']?.toString() ?? '',
+              );
+            }),
+          );
+        final pending = _pendingSubtitleUri;
+        if (pending != null) {
+          _pendingSubtitleUri = null;
+          for (final candidate in _textTracks) {
+            if (candidate.label == pending) {
+              unawaited(_applyTextTrackIndex(candidate.index));
+              break;
+            }
+          }
+        }
         final tracks = Tracks(
           video: [
             VideoTrack.auto(),
@@ -239,7 +281,16 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
             AudioTrack.no(),
             if (hasAudio) const AudioTrack('0', null, null),
           ],
-          subtitle: [SubtitleTrack.auto(), SubtitleTrack.no()],
+          subtitle: [
+            SubtitleTrack.auto(),
+            SubtitleTrack.no(),
+            for (final track in _textTracks)
+              SubtitleTrack(
+                '${track.index}',
+                track.label.isEmpty ? null : track.label,
+                track.language.isEmpty ? null : track.language,
+              ),
+          ],
         );
         state = state.copyWith(tracks: tracks);
         tracksController.add(tracks);
@@ -289,7 +340,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
     } else {
       return;
     }
-    final tag = media.extras?['tag']?.toString();
+    final extras = media.extras ?? const <String, dynamic>{};
+    final tag = extras['tag']?.toString();
     await _channel.invokeMethod<void>('open', {
       'id': id,
       'url': media.uri,
@@ -297,6 +349,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       'startMs': media.start?.inMilliseconds ?? 0,
       'play': play,
       'tag': tag,
+      if (extras['drm'] is Map) 'drm': extras['drm'],
+      if (extras['subtitles'] is List) 'subtitles': extras['subtitles'],
     });
   }
 
@@ -305,6 +359,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
     String url, {
     Map<String, String> headers = const {},
     required String tag,
+    Map<String, Object?>? drm,
+    List<Map<String, Object?>>? subtitles,
   }) async {
     final id = await _requireId();
     if (id == null) return;
@@ -313,6 +369,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       'url': url,
       'headers': headers,
       'tag': tag,
+      'drm': ?drm,
+      'subtitles': ?subtitles,
     });
   }
 
@@ -430,8 +488,42 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   @override
   Future<void> setAudioTrack(AudioTrack track) async {}
 
+  Future<void> _applyTextTrackIndex(int index) async {
+    final id = await _requireId();
+    if (id == null) return;
+    await _channel.invokeMethod<void>('setSubtitle', {
+      'id': id,
+      'index': index,
+    });
+  }
+
   @override
-  Future<void> setSubtitleTrack(SubtitleTrack track) async {}
+  Future<void> setSubtitleTrack(SubtitleTrack track) async {
+    // -1 关闭文本轨；-2 清除 override 交回播放器默认选择；>=0 选中具体轨。
+    _pendingSubtitleUri = null;
+    var index = -1;
+    if (track.id == 'auto') {
+      index = -2;
+    } else {
+      final parsed = int.tryParse(track.id);
+      if (parsed != null) {
+        index = parsed;
+      } else if (track.uri) {
+        // 外挂字幕以 URI 作为 id：ExoPlayer 侧把同一 URI 作为文本轨 label 上报。
+        // 轨列表可能晚于 open 到达，先记下来，等 tracks 事件补应用。
+        _pendingSubtitleUri = track.id;
+        for (final candidate in _textTracks) {
+          if (candidate.label == track.id) {
+            index = candidate.index;
+            _pendingSubtitleUri = null;
+            break;
+          }
+        }
+        if (_pendingSubtitleUri != null) return;
+      }
+    }
+    await _applyTextTrackIndex(index);
+  }
 
   @override
   Future<int> get handle async => (await _requireId()) ?? 0;

@@ -370,7 +370,9 @@ func (engine *nativeEngine) castPlay(ctx context.Context, input nativeInput) (an
 		stream.nativeRelease(token)
 		return nil, err
 	}
-	if len(media.CENCKey) > 0 {
+	// 去掉「DRM 禁止投屏」的限制：只要媒体带明文内容密钥（cencKey 或
+	// DRM.ContentKeys），投屏地址就输出解密后的明文流，接收端无需 DRM 能力。
+	if len(media.CENCKey) > 0 || media.DRM.HasClearKey() {
 		if err := stream.nativeDecrypt(ctx, token, *media); err != nil {
 			stream.nativeRelease(token)
 			return nil, err

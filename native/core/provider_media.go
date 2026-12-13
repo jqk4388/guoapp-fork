@@ -21,6 +21,8 @@ type ProviderMedia struct {
 	HLSKey      []byte
 	CENCKey     []byte
 	PESKey      []byte
+	DRM         *MediaDRM
+	Subtitles   []MediaSubtitle
 	Quality     int
 	Variants    []ProviderMedia
 }

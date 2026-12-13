@@ -48,26 +48,32 @@ type nativeStreamAsset struct {
 	total       int64
 	etag        string
 	modified    string
+	// headers 是转发到上游时需要额外注入的请求头（字幕自定义头、DRM licenseHeaders）。
+	headers map[string]string
 }
 
 type nativeStreamSession struct {
-	origin       string
-	credentials  *MediaCredentials
-	source       string
-	mu           sync.Mutex
-	assets       map[string]nativeStreamAsset
-	referer      string
-	key          []byte
-	ctx          context.Context
-	cancel       context.CancelFunc
-	lastUsed     time.Time
-	diagnosticID string
-	cencKey      []byte
-	cencAuto     bool
-	cencMu       sync.Mutex
-	cenc         *cencLayout
-	pesKey           []byte
-	playlistProvided bool
+	origin              string
+	credentials         *MediaCredentials
+	source              string
+	mu                  sync.Mutex
+	assets              map[string]nativeStreamAsset
+	referer             string
+	key                 []byte
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	lastUsed            time.Time
+	diagnosticID        string
+	cencKey             []byte
+	cencAuto            bool
+	cencMu              sync.Mutex
+	cenc                *cencLayout
+	pesKey              []byte
+	drm                 *MediaDRM
+	drmLicenseAsset     string
+	drmCertificateAsset string
+	subtitleAssets      []string
+	playlistProvided    bool
 }
 
 type nativeStreamServer struct {
@@ -224,7 +230,13 @@ func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia)
 	stream.listenerMu.Lock()
 	origin := stream.address
 	stream.listenerMu.Unlock()
-	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: append([]byte(nil), media.CENCKey...), pesKey: append([]byte(nil), media.PESKey...), playlistProvided: media.Playlist != "", ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
+	cencKey := append([]byte(nil), media.CENCKey...)
+	if len(cencKey) == 0 && media.DRM.HasClearKey() {
+		// license-based DRM 带明文内容密钥时复用 CENC 明文导出链。
+		// cencAuto 保持 false：普通播放仍是密文，只有 ?decrypt=1 才输出明文供下载/投屏。
+		cencKey = append([]byte(nil), media.DRM.DefaultKey()...)
+	}
+	session := &nativeStreamSession{origin: origin, assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, cencKey: cencKey, pesKey: append([]byte(nil), media.PESKey...), drm: media.DRM, playlistProvided: media.Playlist != "", ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.Credentials, source: source, diagnosticID: nativeStreamID(token)}
 	stream.mu.Lock()
 	for id, old := range stream.sessions {
 		if time.Since(old.lastUsed) > 10*time.Minute {
@@ -257,6 +269,8 @@ func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia)
 	if isHLS || strings.Contains(entry.contentType, "mpegurl") {
 		entry.kind = "entry_playlist"
 	}
+	stream.registerDRMAssets(token, session, media.DRM)
+	stream.registerSubtitleAssets(token, session, media.Subtitles)
 	return stream.nativeAsset(token, session, entry), token
 }
 
@@ -303,7 +317,8 @@ func (stream *nativeStreamServer) nativeAsset(token string, session *nativeStrea
 }
 
 func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStreamSession, body, base string) (string, error) {
-	if stream.downloader.filterHLSAdsEnabled() {
+	// DRM 清单里的 #EXT-X-KEY / skd:// 不能当广告段过滤，否则密钥标签会被误删。
+	if stream.downloader.filterHLSAdsEnabled() && session.drm == nil {
 		body = FilterHLSAds(body, base)
 	}
 	var output []string
@@ -324,6 +339,11 @@ func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStr
 			}
 			address := parsed.ResolveReference(relative).String()
 			if !IsProviderHTTPMediaURL(address) {
+				// license-based DRM 的密钥 URI（skd://expressplay_token 等）不是媒体地址，
+				// 原样交给播放器，由 DRM 会话经 license 代理取密钥。
+				if key && session.drm != nil {
+					return reference
+				}
 				return ""
 			}
 			kind := "segment"
@@ -370,6 +390,12 @@ func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStr
 				if updated == "" {
 					invalid = true
 				}
+				if updated != "" && strings.HasPrefix(text, "#EXT-X-MEDIA:") && strings.Contains(text, "TYPE=SUBTITLES") {
+					// 记录清单内嵌字幕的回环地址，投屏时由 Dart 层把 host 换成局域网地址。
+					session.mu.Lock()
+					session.subtitleAssets = append(session.subtitleAssets, updated)
+					session.mu.Unlock()
+				}
 				return "URI=\"" + updated + "\""
 			})
 			if invalid {
@@ -385,7 +411,8 @@ func (stream *nativeStreamServer) nativeRewrite(token string, session *nativeStr
 }
 
 func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodGet && request.Method != http.MethodHead {
+	// license-based DRM 的许可证挑战是 POST，需要放行；其余媒体请求仍只读。
+	if request.Method != http.MethodGet && request.Method != http.MethodHead && request.Method != http.MethodPost {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -419,6 +446,16 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	stop := context.AfterFunc(session.ctx, cancel)
 	defer stop()
 	writer.Header().Set("Cache-Control", "no-store")
+	if asset.kind == "license" {
+		if request.Method == http.MethodPost {
+			stream.nativeServeLicense(ctx, writer, request, session, asset, info)
+			return
+		}
+		if request.Method != http.MethodGet && request.Method != http.MethodHead {
+			writer.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+	}
 	if len(session.cencKey) > 0 && asset.kind == "media" && (session.cencAuto || request.URL.Query().Get("decrypt") == "1") {
 		stream.nativeServeDecrypted(ctx, writer, request, session, asset)
 		return
@@ -470,6 +507,11 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	}
 	upstream.Header.Set("User-Agent", UserAgent)
 	upstream.Header.Set("Referer", session.referer)
+	for name, value := range asset.headers {
+		if value != "" && !strings.EqualFold(name, "Content-Length") {
+			upstream.Header.Set(name, value)
+		}
+	}
 	for _, name := range []string{"Range", "If-Range"} {
 		if value := request.Header.Get(name); value != "" {
 			upstream.Header.Set(name, value)
@@ -521,6 +563,12 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		if !strings.HasPrefix(text, "#EXTM3U") {
 			stream.nativeLog(info, "playlist_invalid", finalURL.String(), "", 0, contentType)
 			http.Error(writer, "播放列表无效", http.StatusBadGateway)
+			return
+		}
+		if asset.kind == "subtitle" {
+			// 站点的字幕轨是 WebVTT 播放列表（多个 .vtt 分片），而 Media3 / mpv 的
+			// 外挂字幕只接受单个 VTT。这里把分片拉下来合并成一个明文 WebVTT。
+			stream.nativeServeSubtitlePlaylist(ctx, writer, session, asset, text, finalURL)
 			return
 		}
 		rewritten, err := stream.nativeRewrite(parts[0], session, text, finalURL.String())
@@ -641,4 +689,234 @@ func (stream *nativeStreamServer) nativeServePESWholeSegment(
 	writer.Header().Set("Cache-Control", "no-store")
 	// ServeContent 负责解析 Range / If-Range，返回 206 + 正确的 Content-Range。
 	http.ServeContent(writer, request, name, time.Time{}, bytes.NewReader(plain))
+}
+
+// registerDRMAssets 把 license / certificate 地址注册成回环代理资源。
+// 播放器的 DRM 会话只访问 127.0.0.1，由代理注入请求头并转发到真实 license server；
+// 这样原生播放器拿不到站点 Cookie，ExpressPlayToken 也只留在 core 侧。
+func (stream *nativeStreamServer) registerDRMAssets(token string, session *nativeStreamSession, drm *MediaDRM) {
+	if drm == nil {
+		return
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if drm.LicenseURL != "" {
+		id := "drm-license.bin"
+		session.assets[id] = nativeStreamAsset{
+			kind: "license", address: drm.LicenseURL, contentType: "application/octet-stream",
+			headers: drm.LicenseHeaders,
+		}
+		session.drmLicenseAsset = session.origin + "/" + token + "/" + id
+	}
+	if drm.CertificateURL != "" {
+		id := "drm-certificate.cer"
+		session.assets[id] = nativeStreamAsset{
+			kind: "certificate", address: drm.CertificateURL, contentType: "application/octet-stream",
+			headers: drm.LicenseHeaders,
+		}
+		session.drmCertificateAsset = session.origin + "/" + token + "/" + id
+	}
+}
+
+// registerSubtitleAssets 为模块显式给出的外挂字幕生成回环地址并写回 ProxyURL。
+// subtitles 是切片，元素赋值会反映到调用方，随后由 nativeSubtitlesOf 生成 nativePlan。
+func (stream *nativeStreamServer) registerSubtitleAssets(token string, session *nativeStreamSession, subtitles []MediaSubtitle) {
+	for i := range subtitles {
+		subtitle := &subtitles[i]
+		if strings.TrimSpace(subtitle.URL) == "" || !IsProviderHTTPMediaURL(subtitle.URL) {
+			continue
+		}
+		contentType := subtitle.MIMEType
+		if contentType == "" {
+			contentType = "text/vtt"
+		}
+		extension := ".vtt"
+		switch contentType {
+		case "application/x-subrip":
+			extension = ".srt"
+		case "application/ttml+xml":
+			extension = ".ttml"
+		case "text/plain":
+			extension = ".txt"
+		}
+		id := fmt.Sprintf("subtitle-%d%s", i, extension)
+		asset := nativeStreamAsset{
+			kind: "subtitle", address: subtitle.URL, contentType: contentType,
+			headers: subtitle.Headers,
+		}
+		proxy := session.origin + "/" + token + "/" + id
+		session.mu.Lock()
+		session.assets[id] = asset
+		session.subtitleAssets = append(session.subtitleAssets, proxy)
+		session.mu.Unlock()
+		subtitle.ProxyURL = proxy
+	}
+}
+
+func (stream *nativeStreamServer) sessionFor(token string) *nativeStreamSession {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	return stream.sessions[token]
+}
+
+// drmLicenseURL / drmCertificateURL 返回交给播放器的回环代理地址。
+// 会话已释放时退回模块给出的原始地址，避免播放器拿到空 URL。
+func (stream *nativeStreamServer) drmLicenseURL(token string, drm *MediaDRM) string {
+	if drm == nil {
+		return ""
+	}
+	if session := stream.sessionFor(token); session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.drmLicenseAsset != "" {
+			return session.drmLicenseAsset
+		}
+	}
+	return drm.licenseURLForPlayer()
+}
+
+func (stream *nativeStreamServer) drmCertificateURL(token string, drm *MediaDRM) string {
+	if drm == nil {
+		return ""
+	}
+	if session := stream.sessionFor(token); session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+		if session.drmCertificateAsset != "" {
+			return session.drmCertificateAsset
+		}
+	}
+	return drm.certificateURLForPlayer()
+}
+
+// nativeServeLicense 转发 DRM 许可证挑战（二进制 POST body），注入模块给出的
+// licenseHeaders 与站点凭据，并把响应原样回给播放器。
+// 日志只记录状态码与内容类型：ExpressPlayToken 在 query 里，
+// nativeStreamTarget 只取 path，不会把 token 写进诊断。
+func (stream *nativeStreamServer) nativeServeLicense(
+	ctx context.Context,
+	writer http.ResponseWriter,
+	request *http.Request,
+	session *nativeStreamSession,
+	asset nativeStreamAsset,
+	info nativeStreamDiagnostic,
+) {
+	const maxLicenseBody = 2 << 20
+	body, err := io.ReadAll(io.LimitReader(request.Body, maxLicenseBody+1))
+	if err != nil || len(body) > maxLicenseBody {
+		http.Error(writer, "DRM 许可证请求过大", http.StatusBadRequest)
+		return
+	}
+	upstream, err := http.NewRequestWithContext(ctx, http.MethodPost, asset.address, bytes.NewReader(body))
+	if err != nil {
+		http.Error(writer, "DRM 许可证地址无效", http.StatusBadGateway)
+		return
+	}
+	contentType := request.Header.Get("Content-Type")
+	if contentType == "" {
+		if session.drm != nil && session.drm.RequestMode == DRMRequestJSON {
+			contentType = "application/json"
+		} else {
+			contentType = "application/octet-stream"
+		}
+	}
+	upstream.Header.Set("Content-Type", contentType)
+	upstream.Header.Set("User-Agent", UserAgent)
+	upstream.Header.Set("Referer", session.referer)
+	for name, value := range asset.headers {
+		if value != "" && !strings.EqualFold(name, "Content-Length") {
+			upstream.Header.Set(name, value)
+		}
+	}
+	for _, name := range []string{"Authorization", "X-Requested-With"} {
+		if value := request.Header.Get(name); value != "" {
+			upstream.Header.Set(name, value)
+		}
+	}
+	response, err := stream.nativeRequest(upstream)
+	if err != nil {
+		stream.nativeLogError(info, "drm_license_error", "", err, "")
+		http.Error(writer, "DRM 许可证服务不可用，请重试", http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	stream.nativeLog(info, "drm_license", "", "", response.StatusCode, response.Header.Get("Content-Type"))
+	for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control"} {
+		if value := response.Header.Get(name); value != "" {
+			writer.Header().Set(name, value)
+		}
+	}
+	writer.WriteHeader(response.StatusCode)
+	buf := getStreamCopyBuffer()
+	defer putStreamCopyBuffer(buf)
+	_, _ = io.CopyBuffer(streamWriterOnly{writer}, streamReaderOnly{response.Body}, buf[:])
+}
+
+// nativeServeSubtitlePlaylist 把 HLS 的 WebVTT 字幕播放列表（多个 .vtt 分片）
+// 展开合并成一个明文 WebVTT，供 Media3 / mpv 作为外挂字幕加载。
+// 分片时间戳按站点原样保留（GagaOOLala 的字幕分片使用全局时间轴）。
+func (stream *nativeStreamServer) nativeServeSubtitlePlaylist(
+	ctx context.Context,
+	writer http.ResponseWriter,
+	session *nativeStreamSession,
+	asset nativeStreamAsset,
+	playlist string,
+	base *url.URL,
+) {
+	var lines []string
+	headerWritten := false
+	for _, raw := range strings.Split(strings.ReplaceAll(playlist, "\r\n", "\n"), "\n") {
+		reference := strings.TrimSpace(raw)
+		if reference == "" || strings.HasPrefix(reference, "#") {
+			continue
+		}
+		relative, err := url.Parse(reference)
+		if err != nil {
+			continue
+		}
+		address := base.ResolveReference(relative).String()
+		// 字幕播放列表带 CDN 签名时，相对分片没有 query，继承同一签名。
+		if base.RawQuery != "" && !strings.Contains(address, "?") {
+			address += "?" + base.RawQuery
+		}
+		if !IsProviderHTTPMediaURL(address) {
+			continue
+		}
+		upstream, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+		if err != nil {
+			continue
+		}
+		upstream.Header.Set("User-Agent", UserAgent)
+		upstream.Header.Set("Referer", session.referer)
+		for name, value := range asset.headers {
+			if value != "" && !strings.EqualFold(name, "Content-Length") {
+				upstream.Header.Set(name, value)
+			}
+		}
+		response, err := stream.nativeRequest(upstream)
+		if err != nil {
+			continue
+		}
+		chunk, readErr := io.ReadAll(io.LimitReader(response.Body, 2<<20))
+		_ = response.Body.Close()
+		if readErr != nil {
+			continue
+		}
+		content := strings.TrimSpace(strings.TrimPrefix(string(chunk), "\ufeff"))
+		content = strings.TrimSpace(strings.TrimPrefix(content, "WEBVTT"))
+		if !headerWritten {
+			lines = append(lines, "WEBVTT")
+			headerWritten = true
+		}
+		if content != "" {
+			lines = append(lines, content)
+		}
+	}
+	if len(lines) == 0 {
+		http.Error(writer, "字幕播放列表为空", http.StatusBadGateway)
+		return
+	}
+	writer.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	writer.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(writer, strings.Join(lines, "\n\n")+"\n")
 }

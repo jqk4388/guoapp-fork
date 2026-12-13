@@ -217,6 +217,24 @@ class PlaybackSettingsList extends StatelessWidget {
               ],
             ),
           ],
+          if (session.subtitles.hasTracks) ...[
+            const SizedBox(height: 18),
+            Text(tr('字幕'), style: label),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final choice in session.subtitles.options)
+                  _Choice(
+                    label: choice.label,
+                    selected: choice.id == session.subtitles.selectedId,
+                    onSelected: () =>
+                        _change(() => session.selectSubtitle(choice)),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 18),
           Text(sleepTimerLabel(session), style: label),
           const SizedBox(height: 10),

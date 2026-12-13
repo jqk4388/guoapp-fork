@@ -186,7 +186,16 @@ func (stream *nativeStreamServer) nativeDecrypt(ctx context.Context, token strin
 	if session == nil {
 		return errors.New("播放已结束")
 	}
-	session.cencKey = media.CENCKey
+	// license-based DRM 带明文内容密钥时，与 cencKey 走同一条明文导出链。
+	// L1 Widevine 密钥不出 TEE，拿不到 ContentKeys 时无法导出，只能本机播放。
+	key := append([]byte(nil), media.CENCKey...)
+	if len(key) == 0 && media.DRM.HasClearKey() {
+		key = append([]byte(nil), media.DRM.DefaultKey()...)
+	}
+	if len(key) != 16 {
+		return errors.New("该片源没有可导出的明文内容密钥，无法解密后投屏或下载")
+	}
+	session.cencKey = key
 	session.cencAuto = true
 	_, err := stream.cencLayout(providerMediaContext(withProxySource(ctx, session.source), session.credentials), session, nativeStreamAsset{address: media.URL})
 	return err

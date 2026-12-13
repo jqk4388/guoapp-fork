@@ -130,6 +130,9 @@ type nativePlan struct {
 	DecryptedURL    string            `json:"decryptedUrl,omitempty"`
 	Headers         map[string]string `json:"headers"`
 	Key             string            `json:"decryptionKey,omitempty"`
+	DRM             *nativeDRM        `json:"drm,omitempty"`
+	Subtitles       []nativeSubtitle  `json:"subtitles,omitempty"`
+	Player          string            `json:"player,omitempty"`
 	Quality         int               `json:"quality"`
 	Qualities       []int             `json:"qualities"`
 	Session         string            `json:"session,omitempty"`

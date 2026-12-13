@@ -135,6 +135,7 @@ type Host interface {
 	SaveState(name string, data []byte) error
 	PrepareWebMedia(ctx context.Context, media ProviderMedia, sourceName string) (ProviderMedia, error)
 	FinishMedia(ctx context.Context, media ProviderMedia, source string) (ProviderMedia, error)
+	MediaCapabilities() map[string]any
 }
 
 func (d *Downloader) FetchText(ctx context.Context, request TextRequest) (TextResponse, error) {

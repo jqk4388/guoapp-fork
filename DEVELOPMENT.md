@@ -113,6 +113,7 @@ Flutter 界面 + Go 原生核心。站源请求、解析、签名、缓存、下
   - 网络：`fetch(request)`、`fetchText(request)`、`fetchPlaylist(request)`、`resolveRedirects(urls)`（并发 `HEAD` 解析短命跳转地址，跳过限流器，跨域名重定向只校验并返回 `Location` 不追打外部目标，单次上限 512 条，失败项保留原地址）、`reserve({ url, lane, background })`（先占限流名额，返回的 `ticket` 传给 `fetch`，用于签名里带时间戳的请求）、`retries()`、`maxPages()`、`sleep(ms)`。`fetch` 响应带 `url`（最终响应地址），`acceptStatus` 列出按正常响应返回的错误状态码（响应体须是 JSON），`noRedirect: true`（仅 `api >= 2`）禁用重定向并将 3xx 原样返回。`fetch` 和 `reserve` 抛出的错误带 `backoff`（站点要求暂缓）和 `oversized`（响应过大）属性，`fetch` 的错误还带 `status`、`body`、`blocked`（站点返回的状态码、响应体和是否被拦截）；报错信息里的站源名取清单的 `name`。`fetch` 的 `body` 可以是字符串或字节，`binary: true` 时响应的 `body` 为 `Uint8Array`（错误上的 `body` 仍是文本）；`fetch` 的 `direct` 改用不带浏览器指纹的普通连接；`fetchText` 的 `mirrors` 列出主地址失败后依次尝试的候选地址；`preferredSite()` 返回最近一次请求成功的域名（`scheme://host`）。所有请求及 `followRedirects: true` / `fetchText` 的每一跳重定向都须命中白名单（静态或已激活的动态域名），跨站重定向自动剥离敏感头；动态域名直连强制校验目标解析为公网 IP。
   - 动态域名（仅 `api >= 2`）：`setDynamicHosts(hosts)`（覆盖式注册动态公网域名，落盘保存在 `modules/.dynamic-hosts/<id>.json`，`discovered` 模式仅允许注册由 `sources` 响应或重定向发现的域名）、`dynamicHosts()`（返回当前生效的动态域名列表）、`discoveredHosts()`（返回当前候选发现池中的域名列表）。
   - 媒体：`prepareWebMedia(media, sourceName)`、`finishMedia(media)`。`resolveMedia` 返回的 `cencKey`、`hlsKey` 用 Base64 字符串。
+  - 能力：`mediaCapabilities()` 返回 `{ platform, drm[], drmPending, drmScheme, subtitleMimeTypes[], inlineSubtitleTracks, licenseProxy, clearExport }`。Android 的 `drm` 为 `["widevine","playready"]`；iOS 的 `drmPending` 为 true（FairPlay 待实现）。
   - 目录：`catalogContext()` 返回 `{ more, background }`，`isKnown(id)` 判断剧集是否已在列表里，`reportProgress(items)` 边取边上报。
   - 数据：`loadState(name)`、`saveState(name, value)`（按模块隔离、存到磁盘），`cacheGet(key)`、`cacheSet(key, value, ttlMs)`（同一模块各实例共享的内存缓存，`ttlMs` 为 0 表示不过期，`value` 为 `null` 删除），`exclusive(fn)`，`log(message)`。
   - 解析：`parseUrl(raw)`、`resolveUrl(base, ref)`（按 `base` 解析相对地址）、`parseHtml(text)`（返回 `{ tag, attrs, text, children }` 节点树）、`preserveIntegers(text)`（把 JSON 里超出安全范围的整数改成字符串，再交给 `JSON.parse`）。
@@ -121,6 +122,47 @@ Flutter 界面 + Go 原生核心。站源请求、解析、签名、缓存、下
 - 调试：在 `native` 下执行 `go run ./cmd/moduletool <模块目录> <请求 JSON>`，在临时数据目录里加载该模块并依次执行请求，例如 `{"action":"catalog","source":"jsexample","page":1}`。
 - 运行环境不是浏览器也不是 Node：没有 `fetch`、`URL`、`Buffer`、`atob`、`TextEncoder` 这些全局对象。
 - 剧和分集的 ID 会写进用户的追剧、记录和下载，发布后不能改格式。
+
+### license-based DRM 与字幕（`resolveMedia` 返回结构）
+
+`resolveMedia` / `prepareWebMedia` 的 `media` 除 `url` / `referer` / `credentials` / `hlsKey` / `cencKey` / `pesKey` 外，还可返回：
+
+```js
+{
+  url: "https://cdn.example/video.mpd",
+  drm: {
+    scheme: "widevine",              // widevine | playready | fairplay | clearkey
+    licenseUrl: "https://license.example/rights?token=...",
+    certificateUrl: "",              // FairPlay 用，本轮待定
+    contentId: "",
+    licenseHeaders: {},              // 转发到 license server 时附加的请求头
+    requestMode: "arraybuffer",      // arraybuffer | spc | json
+    multiSession: false,
+    forceDefaultLicenseUri: false,
+    contentKeys: {}                  // KID -> 16 字节密钥（Base64）；L1 通常拿不到
+  },
+  subtitles: [
+    {
+      url: "https://cdn.example/zh-Hans.m3u8?token=...",
+      label: "简体中文",
+      language: "zh-Hans",
+      mimeType: "text/vtt",          // text/vtt | application/x-subrip | application/ttml+xml
+      default: true,
+      forced: false,
+      headers: {}
+    }
+  ]
+}
+```
+
+约定：
+
+- `drm` 与 `hlsKey` / `cencKey` / `pesKey` **互斥**，同时出现会被 `validate()` 拒绝。
+- `licenseUrl` 必须是完整 HTTP(S) 地址。应用会把它换成本机回环代理地址（`drm-license.bin`），播放器的许可证挑战 POST 到 `127.0.0.1`，由代理注入 `licenseHeaders` 后转发；诊断日志只记录 URL path，不记录 query 里的 token。
+- `contentKeys` 有值时应用额外产出 `decryptedUrl`（`?decrypt=1`），供下载 / 投屏导出明文；没有值时只能播放（Widevine L1 密钥不出 TEE）。
+- 字幕 URL 会被换成回环代理地址。若上游是 HLS WebVTT 播放列表（`.m3u8`），代理会展开分片并合并成单个明文 WebVTT 再交给播放器（Android Media3 `SubtitleConfiguration` / mpv `sub-add`）。
+- HLS 清单内嵌字幕无需模块提供：`#EXT-X-MEDIA:TYPE=SUBTITLES` 由回环代理改写并保留，播放器通过 `tracks` 事件上报。
+- DRM 播放目前只在 Android 实现（Media3 Widevine / PlayReady）；iOS / FairPlay 与桌面 DRM 待定，但字幕控制器与选择 UI 是全平台的。
 
 ## 发布
 
