@@ -577,8 +577,8 @@ private class ExoPlayerInstance(
         height: Int,
         frameRate: Int,
         bitRate: Int,
-    ): Boolean {
-        if (disposed || decodedExporter != null) return false
+    ): Map<String, Any?> {
+        if (disposed || decodedExporter != null) return mapOf("ok" to false, "audio" to false)
         return try {
             val exporter = DecodedCastExporter(File(path), width, height, frameRate, bitRate)
             decodedExporter = exporter
@@ -587,10 +587,10 @@ private class ExoPlayerInstance(
             needsSurface = false
             player.setVideoSurface(exporter.surface)
             updateFirstFrameWatchdog()
-            true
+            mapOf("ok" to true, "audio" to exporter.hasAudioTrack())
         } catch (_: Throwable) {
             decodedExporter = null
-            false
+            mapOf("ok" to false, "audio" to false)
         }
     }
 

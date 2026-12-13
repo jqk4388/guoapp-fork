@@ -361,7 +361,7 @@ class _CastPageState extends State<CastPage> {
     if (_exporting) return;
     setState(() => _exporting = true);
     try {
-      await DecodedCastExport.start(
+      final export = await DecodedCastExport.start(
         _session.detail.drama.id,
         _episodes[_index].number,
       );
@@ -369,7 +369,9 @@ class _CastPageState extends State<CastPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            tr('已开始解码录制，请在本机以 1x 播完这一集后再回来投屏'),
+            export.audio
+                ? tr('已开始解码录制（含音频），请在本机以 1x 播完这一集后再回来投屏')
+                : tr('已开始解码录制（仅视频，未获录音授权），请播完这一集后再回来投屏'),
           ),
         ),
       );

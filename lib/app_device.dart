@@ -202,6 +202,16 @@ class AppDevice {
     }
   }
 
+  /// 解码后投屏音频轨：弹出 MediaProjection 授权（Android 10+）。
+  static Future<bool> requestAudioCapture() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    try {
+      return await channel.invokeMethod<bool>('requestAudioCapture') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<void> exportVideo(
     String source,
     String folder,

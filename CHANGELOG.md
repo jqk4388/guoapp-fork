@@ -2,6 +2,12 @@
 
 每个版本一节，标题为 `pubspec.yaml` 中的完整版本号。发布工作流会把对应一节写入 GitHub Release 说明。
 
+## 2.0.12+127
+
+- 新增 license-based DRM 播放支持（目前仅 Android）：站源模块可下发 `drm`（Widevine / PlayReady）与 `subtitles`，回环代理转发 license 挑战并放行 `skd://` 密钥标签，Android Media3 用 `DrmConfiguration` 完成授权；字幕轨由全平台 `SubtitleController` 统一发现与切换。
+- 去掉「DRM 禁止下载/投屏」限制：拿到明文内容密钥时下载器改拉 `?decrypt=1` 明文 MP4；投屏可输出明文流。L1 密钥不出 TEE 时给出明确提示，改为「解码后投屏」——Android 端把 ExoPlayer 解码后的画面与 AudioPlaybackCapture 采集的音频分别编码为 H.264 / AAC，封装成含音视频轨的明文 MP4，再由回环服务投给 DLNA 设备。
+- 解码后投屏的音频需要 Android 10+ 与用户授权的 MediaProjection；未授权时自动降级为纯视频导出。
+
 ## 2.0.12+126
 
 - 修复本地回环代理在播放器对 TS 分片发出非 0 起点 `Range` 请求（seek / 探测 / 播放出错后自动恢复）时透传阿里云私有加密密文的问题：这类请求现在改为向 CDN 取完整分片、整体做 AES-128-ECB 的 PES 解密，再按播放器请求的 `Range` 返回明文。用真实分片验证 `bytes=1-` / `bytes=188-` / `bytes=1000-` 均返回明文（529 个连续 ADTS 帧），无 Range 与 `bytes=0-` 保持原行为不变。另外，模块提供播放列表但 `pesKey` 缺失时会留下 `pes_key_absent` 诊断线索，且不影响其它非私有加密片源。

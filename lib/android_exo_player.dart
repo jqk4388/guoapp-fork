@@ -144,7 +144,7 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
 
   /// 解码后投屏：把当前 ExoPlayer 解码后的画面交给原生
   /// MediaCodec + MediaMuxer 重新封装成明文 MP4。
-  static Future<bool> startDecodedExport(
+  static Future<Map<String, Object?>> startDecodedExport(
     String path, {
     int width = 1280,
     int height = 720,
@@ -153,7 +153,7 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   }) async {
     for (final instance in _instances.values) {
       if (instance._disposed || !instance._ready) continue;
-      return await _channel.invokeMethod<bool>('startDecodedExport', {
+      return await _channel.invokeMapMethod<String, Object?>('startDecodedExport', {
             'id': instance._id,
             'path': path,
             'width': width,
@@ -161,9 +161,9 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
             'frameRate': frameRate,
             'bitRate': bitRate,
           }) ??
-          false;
+          <String, Object?>{'ok': false, 'audio': false};
     }
-    return false;
+    return <String, Object?>{'ok': false, 'audio': false};
   }
 
   static Future<bool> stopDecodedExport() async {

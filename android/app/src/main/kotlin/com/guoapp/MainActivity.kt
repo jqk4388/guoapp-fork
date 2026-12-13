@@ -29,6 +29,7 @@ import android.content.res.Resources
 import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.Uri
@@ -55,6 +56,8 @@ private const val SURFACE_RESIZE_REDRAW_WAIT_MS = 100L
 private const val ORIENTATION_SETTLE_MS = 800L
 private const val CREATE_DOCUMENT_REQUEST = 7301
 private const val STORAGE_PERMISSION_REQUEST = 7302
+private const val AUDIO_CAPTURE_REQUEST = 7303
+private const val AUDIO_PERMISSION_REQUEST = 7304
 private const val PICTURE_IN_PICTURE_ACTION = "com.guoapp.PICTURE_IN_PICTURE_ACTION"
 
 private const val LARGE_CANVAS_DP = 1000f
@@ -74,6 +77,7 @@ class MainActivity : FlutterActivity() {
     private var pictureInPictureReceiver: BroadcastReceiver? = null
     private var documentResult: MethodChannel.Result? = null
     private var permissionResult: MethodChannel.Result? = null
+    private var audioCaptureResult: MethodChannel.Result? = null
     private var textInput: TextInputBridge? = null
     private var mediaControls: MediaControls? = null
     private var exoPlayer: ExoPlayerBridge? = null
@@ -572,6 +576,27 @@ class MainActivity : FlutterActivity() {
                                 DocumentsContract.deleteDocument(contentResolver, Uri.parse(uri))
                             }.getOrDefault(false))
                         }
+                        // 解码后投屏的音频轨：AudioPlaybackCapture 需要 MediaProjection 授权。
+                        "requestAudioCapture" -> {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                                result.success(false)
+                            } else if (DecodedCastProjection.available()) {
+                                result.success(true)
+                            } else if (audioCaptureResult != null) {
+                                result.error("audio_capture_pending", "正在等待录屏授权", null)
+                            } else {
+                                audioCaptureResult = result
+                                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                                    PackageManager.PERMISSION_GRANTED) {
+                                    requestPermissions(
+                                        arrayOf(Manifest.permission.RECORD_AUDIO),
+                                        AUDIO_PERMISSION_REQUEST
+                                    )
+                                } else {
+                                    launchAudioCaptureIntent()
+                                }
+                            }
+                        }
                         "requestVideoExport" -> {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
                                 checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
@@ -657,10 +682,31 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == AUDIO_PERMISSION_REQUEST) {
+            val pending = audioCaptureResult ?: return
+            if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+                audioCaptureResult = null
+                pending.success(false)
+                return
+            }
+            launchAudioCaptureIntent()
+            return
+        }
         if (requestCode != STORAGE_PERMISSION_REQUEST) return
         val result = permissionResult ?: return
         permissionResult = null
         result.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+    }
+
+    private fun launchAudioCaptureIntent() {
+        val pending = audioCaptureResult ?: return
+        try {
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            startActivityForResult(manager.createScreenCaptureIntent(), AUDIO_CAPTURE_REQUEST)
+        } catch (_: Exception) {
+            audioCaptureResult = null
+            pending.success(false)
+        }
     }
 
     @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.O)
@@ -759,6 +805,23 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == AUDIO_CAPTURE_REQUEST) {
+            val pending = audioCaptureResult ?: return
+            audioCaptureResult = null
+            if (resultCode != RESULT_OK || data == null) {
+                pending.success(false)
+                return
+            }
+            val projection = try {
+                val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                manager.getMediaProjection(RESULT_OK, data)
+            } catch (_: Exception) {
+                null
+            }
+            DecodedCastProjection.set(projection)
+            pending.success(projection != null)
+            return
+        }
         if (requestCode != CREATE_DOCUMENT_REQUEST) {
             return super.onActivityResult(requestCode, resultCode, data)
         }

@@ -4,6 +4,7 @@ import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
 import 'android_exo_player.dart';
+import 'app_device.dart';
 import 'app_language.dart';
 import 'core_bridge.dart';
 
@@ -27,17 +28,20 @@ class DecodedCastExport {
     return File(path.join(folder.path, 'decoded-$key-$index.mp4'));
   }
 
-  static Future<File> start(String dramaId, int index) async {
+  /// 返回导出文件与是否成功接入音频轨。
+  static Future<({File file, bool audio})> start(String dramaId, int index) async {
     if (!Platform.isAndroid) {
       throw AppFailure(tr('解码后投屏目前仅支持 Android'));
     }
     final file = await fileFor(dramaId, index);
     if (await file.exists()) await file.delete();
-    final started = await AndroidExoPlayer.startDecodedExport(file.path);
-    if (!started) {
+    // AudioPlaybackCapture 需要 MediaProjection 授权；拒绝时降级为纯视频导出。
+    await AppDevice.requestAudioCapture();
+    final result = await AndroidExoPlayer.startDecodedExport(file.path);
+    if (result['ok'] != true) {
       throw AppFailure(tr('无法启动解码后导出，请先在本机播放该集'));
     }
-    return file;
+    return (file: file, audio: result['audio'] == true);
   }
 
   /// 结束编码（若播放器仍在），并在文件就绪时注册到回环服务，返回投屏 token。

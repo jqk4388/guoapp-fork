@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | Go core | `MediaDRM` / `MediaSubtitle` / `jsDRM` / `jsSubtitle` / `ProviderMedia` / `nativePlan` 全链路字段；`host.mediaCapabilities()`；回环 license POST 代理（`drm-license.bin`）；`skd://` 放行；DRM 清单跳过 `FilterHLSAds`；字幕回环代理并把 WebVTT 播放列表展开成单个 VTT；`ContentKeys` → `decryptedUrl` | 未实现 HLS SAMPLE-AES 分片实时解密；DASH MPD 分片 URL 不经回环改写（依赖 CDN 自带 `hdnts` 签名） |
 | Dart | `PlaybackDRM` / `PlaybackSubtitle` / `PlaybackPlan`；全平台 `SubtitleController`；播放设置面板「字幕」选项；`AndroidExoPlayer` 传 drm/subtitles、真实文本轨、`setSubtitleTrack`；mpv 侧 `SubtitleTrack.uri` 外挂字幕；DRM 时主动从 mpv 升级到 ExoPlayer 并锁定 fallback | 无 Dart 层字幕 overlay（由播放器原生渲染）；桌面 / iOS 不实现 DRM 播放 |
-| Kotlin | Media3 `DrmConfiguration`（Widevine / PlayReady）、`SubtitleConfiguration`、文本轨上报、`setSubtitle` 轨选择；`DecodedCastExporter`（MediaCodec 编码 + MediaMuxer 明文 MP4）与 `startDecodedExport` / `stopDecodedExport` 命令 | FairPlay / iOS 待定；解码后导出当前只有视频轨，未接 AudioPlaybackCapture |
+| Kotlin | Media3 `DrmConfiguration`（Widevine / PlayReady）、`SubtitleConfiguration`、文本轨上报、`setSubtitle` 轨选择；`DecodedCastExporter`（H.264 + AAC 双轨 MediaCodec 编码 + MediaMuxer 明文 MP4）、`DecodedCastProjection` 授权持有者、`startDecodedExport` / `stopDecodedExport` 命令 | FairPlay / iOS 待定；音频轨要求 Android 10+ 且用户授权 MediaProjection，未授权时降级为纯视频 |
 | 模块 | `gagaoolala` 返回 `drm`（优先 DASH + Widevine）与 11 条 HLS 字幕轨 | 无明文 `ContentKeys`（L1 密钥不出 TEE），因此不产出 `decryptedUrl` |
 | 下载 / 投屏 | `app_cast.go` 与 `nativeDecrypt` 支持 `cencKey` / `DRM.ContentKeys` 明文导出；`transferDecryptedMedia` 让下载器改拉 `?decrypt=1` 明文 MP4；`castRegisterDecodedExport` 注册解码后明文 MP4 并按 Range 提供给 DLNA；HLS 下载器与投屏入口都给出明确提示 | 解码后导出需整段录完（MediaMuxer 的 moov 在文件末尾），不能实时镜像投屏 |
 
@@ -422,7 +422,7 @@ if (Platform.isAndroid && planDrmScheme.isNotEmpty) {
 2. **已实现（投屏）**：`app_cast.go` 的条件从 `len(media.CENCKey) > 0` 扩展为 `len(media.CENCKey) > 0 || media.DRM.HasClearKey()`；`nativeDecrypt` 会从 `DRM.DefaultKey()` 取密钥并置 `cencAuto = true`，`lanOrigin()` 把回环地址暴露到局域网，接收端拉到的是明文流。
 3. **已实现（提示，非静默禁止）**：`app_download_hls.go` 遇到 `skd://` / `SAMPLE-AES` / 非 identity `KEYFORMAT` 时，返回「该视频受 license-based DRM 保护且没有可导出的明文内容密钥，暂不能离线下载；请在线播放或投屏」。
 4. **P3 已落地（解密后下载）**：`nativeDownloads.transfer()` 在 `option` 带 `cencKey` 或 `DRM.ContentKeys` 时改走 `transferDecryptedMedia()`：`nativeOpen` → `nativeDecrypt` → `<loopback>/<token>/<asset>.mp4?decrypt=1`，再把它当普通单文件 MP4 交给原下载器；清掉 `Playlist` / 密钥 / `DRM` / `Subtitles` 字段，保证落盘文件是明文且 `record.Key` 为空。断点续传指纹改用**原始上游地址**（`identityURL`），回环 token 变化不会误清空已下载文件。
-5. **P3 已落地（解码后投屏）**：L1 无明文密钥时 `castPlay` 返回「请在 Android 端开启『解码后投屏』」；Android 端 `DecodedCastExporter` 用 `MediaCodec.createInputSurface()` 接 ExoPlayer 解码输出，H.264 重编码后由 `MediaMuxer` 写入缓存目录明文 MP4。Dart 侧 `DecodedCastExport` 负责启动/结束录制并通过 `castRegisterDecodedExport` 注册到回环服务；`nativeServeLocalPlain` 用 `http.ServeContent` 支持 Range，`castPlay(command=play, token=...)` 直接把该明文流交给 DLNA 接收端。注册接口限定应用数据/缓存目录内的普通文件。
+5. **P3 已落地（解码后投屏，含音视频）**：L1 无明文密钥时 `castPlay` 返回「请在 Android 端开启『解码后投屏』」；Android 端 `DecodedCastExporter` 用 `MediaCodec.createInputSurface()` 接 ExoPlayer 解码输出，H.264 重编码后由 `MediaMuxer` 写入缓存目录明文 MP4。音频走 `AudioPlaybackCaptureConfiguration`（`USAGE_MEDIA`）+ `AudioRecord` 采 PCM，经 AAC `MediaCodec` 编码后写入同一 `MediaMuxer` 音轨；授权由 `requestAudioCapture` 弹 `MediaProjectionManager.createScreenCaptureIntent()`，token 存于 `DecodedCastProjection`，`RECORD_AUDIO` 权限与 SDK 29+ 为前提，未授权时降级纯视频。两个 drain 线程共用 `muxerLock`，`addTrack` 计数到 `expectedTracks` 后才 `muxer.start()`，音视频 PTS 都基于 monotonic clock。Dart 侧 `DecodedCastExport` 负责授权、启动/结束录制并通过 `castRegisterDecodedExport` 注册到回环服务；`nativeServeLocalPlain` 用 `http.ServeContent` 支持 Range，`castPlay(command=play, token=...)` 直接把该明文流交给 DLNA 接收端。注册接口限定应用数据/缓存目录内的普通文件。
 6. **密钥来源**：当前只有模块 `drm.contentKeys` 一条路径；Android `MediaDrm` L3 回传 / clearkey license 属于后续阶段。L1 拿不到密钥时只影响「解密后」链路，播放不受影响。
 
 ---
@@ -506,7 +506,8 @@ class SubtitleController extends ChangeNotifier {
 已落地（可直接对照代码）：
 
 - **新增**：`native/core/media_drm.go`、`native/core/media_capabilities.go`、`native/core/media_drm_test.go`、`lib/subtitle_controller.dart`
-- **P3 新增**：`native/core/app_download_drm.go`、`native/core/app_cast_export.go`、`native/core/app_cast_export_test.go`、`lib/decoded_cast_export.dart`、`android/app/src/main/kotlin/com/guoapp/DecodedCastExporter.kt`
+- **P3 新增**：`native/core/app_download_drm.go`、`native/core/app_cast_export.go`、`native/core/app_cast_export_test.go`、`lib/decoded_cast_export.dart`、`android/app/src/main/kotlin/com/guoapp/DecodedCastExporter.kt`、`android/app/src/main/kotlin/com/guoapp/DecodedCastProjection.kt`
+- **音频轨补充**：`android/app/src/main/kotlin/com/guoapp/MainActivity.kt`（`requestAudioCapture` 授权流程）、`android/app/src/main/AndroidManifest.xml`（`RECORD_AUDIO`）、`lib/app_device.dart`（授权入口）
 - **Go core**：`provider_media.go`、`module_script.go`、`provider_host.go`、`app_runtime.go`、`app_playback_routes.go`、`app_stream.go`、`app_stream_cenc.go`、`app_cast.go`、`app_downloads.go`、`app_download_transfer.go`、`app_download_hls.go`
 - **Dart**：`models.dart`、`android_exo_player.dart`、`ios_mpv_queue_player.dart`、`playback_session.dart`、`core_bridge.dart`、`download_export.dart`、`ui/player/cast_page.dart`、`ui/player/playback_handle.dart`、`ui/player/playback_sheets.dart`
 - **Kotlin**：`android/app/src/main/kotlin/com/guoapp/ExoPlayerBridge.kt`
