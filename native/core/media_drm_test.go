@@ -174,6 +174,65 @@ func TestDRMClearKeyProducesDecryptedURL(t *testing.T) {
 	}
 }
 
+func TestDRMSubtitlePlaylistIsFlattenedToSingleVTT(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/video.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nsegment.ts\n#EXT-X-ENDLIST")
+		case "/zh-Hans.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nsub-1.vtt\n#EXTINF:4,\nsub-2.vtt\n#EXT-X-ENDLIST")
+		case "/sub-1.vtt":
+			_, _ = io.WriteString(w, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n第一句\n")
+		case "/sub-2.vtt":
+			_, _ = io.WriteString(w, "WEBVTT\n\n00:00:05.000 --> 00:00:06.000\n第二句\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	engine := &nativeEngine{downloader: &Downloader{client: upstream.Client()}}
+	choice := nativePlaybackChoices(ProviderMedia{
+		URL: upstream.URL + "/video.m3u8",
+		Subtitles: []MediaSubtitle{{
+			URL:      upstream.URL + "/zh-Hans.m3u8",
+			Label:    "简体中文",
+			Language: "zh-Hans",
+			MIMEType: "text/vtt",
+		}},
+	}, 0)
+	plan, err := engine.nativeOpenPlayback(context.Background(), choice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.nativeReleasePlayback(plan.Session)
+	if len(plan.Subtitles) != 1 {
+		t.Fatalf("expected one subtitle, got %d", len(plan.Subtitles))
+	}
+
+	response, err := http.Get(plan.Subtitles[0].URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	text := string(body)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("subtitle proxy status=%d body=%q", response.StatusCode, text)
+	}
+	if strings.Count(text, "WEBVTT") != 1 {
+		t.Fatalf("合并后应只有一个 WEBVTT 头，实际 %d：\n%s", strings.Count(text, "WEBVTT"), text)
+	}
+	if !strings.Contains(text, "第一句") || !strings.Contains(text, "第二句") {
+		t.Fatalf("字幕分片未全部合并：\n%s", text)
+	}
+	if !strings.HasPrefix(response.Header.Get("Content-Type"), "text/vtt") {
+		t.Fatalf("字幕 Content-Type 应为 text/vtt，实际 %q", response.Header.Get("Content-Type"))
+	}
+}
+
 func TestDRMSchemeValidation(t *testing.T) {
 	if err := (&MediaDRM{Scheme: "unknown", LicenseURL: "https://example.com/license"}).Validate(); err == nil {
 		t.Fatal("未知 DRM 方案应被拒绝")
