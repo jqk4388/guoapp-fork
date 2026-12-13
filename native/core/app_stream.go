@@ -43,11 +43,14 @@ type nativeStreamAsset struct {
 	kind        string
 	address     string
 	localFile   string
-	data        []byte
-	contentType string
-	total       int64
-	etag        string
-	modified    string
+	// localPlainFile 是 Android 端「解码后导出」产出的明文 MP4，
+	// 由回环服务直接按 Range 提供，不经过上游请求，也不再做 CENC 解密。
+	localPlainFile string
+	data           []byte
+	contentType    string
+	total          int64
+	etag           string
+	modified       string
 	// headers 是转发到上游时需要额外注入的请求头（字幕自定义头、DRM licenseHeaders）。
 	headers map[string]string
 }
@@ -74,6 +77,8 @@ type nativeStreamSession struct {
 	drmCertificateAsset string
 	subtitleAssets      []string
 	playlistProvided    bool
+	// decodedExport 非空表示该会话是「解码后投屏」使用的明文导出流。
+	decodedExport string
 }
 
 type nativeStreamServer struct {
@@ -438,6 +443,13 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	if !found {
 		stream.nativeLog(info, "asset_missing", "", "", 0, "")
 		http.NotFound(writer, request)
+		return
+	}
+	// 解码后投屏：文件已是明文 MP4，直接按 Range 提供给局域网接收端，
+	// 不再走上游请求，也不再进入 CENC 解密分支。
+	if asset.localPlainFile != "" {
+		writer.Header().Set("Cache-Control", "no-store")
+		stream.nativeServeLocalPlain(writer, request, asset.localPlainFile)
 		return
 	}
 	ctx, cancel := context.WithCancel(providerMediaContext(withProxySource(request.Context(), session.source), session.credentials))

@@ -139,6 +139,23 @@ class ExoPlayerBridge(
                 instance.selectTextTrack(index)
                 result.success(null)
             }
+            // 解码后投屏：把 ExoPlayer 解码后的画面交给 MediaCodec + MediaMuxer
+            // 重新封装成明文 MP4，再交给 Go core 的回环服务投屏。
+            "startDecodedExport" -> withInstance(call, result) { instance ->
+                val path = call.argument<String>("path").orEmpty()
+                if (path.isEmpty()) {
+                    result.error("invalid_path", "缺少导出文件路径", null)
+                    return@withInstance
+                }
+                val width = call.argument<Number>("width")?.toInt() ?: 1280
+                val height = call.argument<Number>("height")?.toInt() ?: 720
+                val frameRate = call.argument<Number>("frameRate")?.toInt() ?: 30
+                val bitRate = call.argument<Number>("bitRate")?.toInt() ?: 4_000_000
+                result.success(instance.startDecodedExport(path, width, height, frameRate, bitRate))
+            }
+            "stopDecodedExport" -> withInstance(call, result) { instance ->
+                result.success(instance.stopDecodedExport())
+            }
             "clearNext" -> withInstance(call, result) { instance ->
                 instance.clearNext()
                 result.success(null)
@@ -550,9 +567,59 @@ private class ExoPlayerInstance(
         updateProgressPolling()
     }
 
+    // 解码后导出期间，显示 Surface 暂存，播放器输出改接编码器 Surface。
+    private var decodedExporter: DecodedCastExporter? = null
+    private var decodedExportPreviousSurface: Surface? = null
+
+    fun startDecodedExport(
+        path: String,
+        width: Int,
+        height: Int,
+        frameRate: Int,
+        bitRate: Int,
+    ): Boolean {
+        if (disposed || decodedExporter != null) return false
+        return try {
+            val exporter = DecodedCastExporter(File(path), width, height, frameRate, bitRate)
+            decodedExporter = exporter
+            decodedExportPreviousSurface = activeSurface
+            activeSurface = exporter.surface
+            needsSurface = false
+            player.setVideoSurface(exporter.surface)
+            updateFirstFrameWatchdog()
+            true
+        } catch (_: Throwable) {
+            decodedExporter = null
+            false
+        }
+    }
+
+    fun stopDecodedExport(): Map<String, Any?> {
+        val exporter = decodedExporter ?: return mapOf("ok" to false)
+        decodedExporter = null
+        val ok = exporter.stop()
+        val previous = decodedExportPreviousSurface
+        decodedExportPreviousSurface = null
+        if (previous != null && previous.isValid) {
+            activeSurface = previous
+            player.setVideoSurface(previous)
+        } else {
+            activeSurface = null
+            needsSurface = true
+            player.clearVideoSurface()
+        }
+        updateFirstFrameWatchdog()
+        return mapOf("ok" to ok, "error" to exporter.error())
+    }
+
     fun attachSurface(surface: Surface) {
         if (disposed || !useSurfaceView || !surface.isValid) return
         if (activeSurface === surface) return
+        if (decodedExporter != null) {
+            // 导出期间保存最新显示 Surface，stopDecodedExport 结束后再恢复。
+            decodedExportPreviousSurface = surface
+            return
+        }
         activeSurface = surface
         needsSurface = false
         player.setVideoSurface(surface)
@@ -561,6 +628,7 @@ private class ExoPlayerInstance(
 
     fun detachSurface(surface: Surface) {
         if (disposed || !useSurfaceView) return
+        if (decodedExportPreviousSurface === surface) decodedExportPreviousSurface = null
         if (activeSurface !== surface) return
         cancelFirstFrameWatchdog()
         activeSurface = null
@@ -1053,6 +1121,9 @@ private class ExoPlayerInstance(
         handler.removeCallbacks(progressPoller)
         cancelFirstFrameWatchdog()
         player.removeListener(this)
+        decodedExporter?.stop()
+        decodedExporter = null
+        decodedExportPreviousSurface = null
         activeSurface = null
         player.clearVideoSurface()
         player.release()

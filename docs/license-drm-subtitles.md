@@ -1,6 +1,6 @@
 # guoapp license-based DRM 与字幕流实现方案
 
-状态：P0 数据契约 / P1 回环 license 代理 / P2 Android DRM + 全平台字幕 已落地；P3「解码后导出」待实施
+状态：P0 数据契约 / P1 回环 license 代理 / P2 Android DRM + 全平台字幕 / P3 解密后下载 + 解码后投屏 已落地；iOS FairPlay 待定
 适用版本：当前 `main`（应用 2.0.12+126，模块 API 1~2，AndroidX Media3 1.9.2）
 触发场景：GagaOOLala 一类「登录成功但流被 DRM 保护」的正版站源
 
@@ -22,8 +22,8 @@
 - **字幕功能全平台接上**：Android / iOS / Windows / Linux / macOS 统一走 `SubtitleController`，mpv 侧用 `sub-file` + `sid`。
 - **去掉「DRM 禁止下载/投屏」限制**，改为「解密后下载、解码后投屏」：
   - 优先路径：DRM 会话拿到内容密钥后，由 `nativeStreamServer` 产出**明文** `decryptedUrl`（`?decrypt=1`），下载器与投屏（LAN origin）直接复用现有明文链路，画质无损、无需重编码；
-  - 兜底路径：Android 侧 `MediaCodec` 解码 + `MediaMuxer` 重封装成 MP4 后落盘 / 投屏（「解码后」），作为后续阶段。
-  - 硬限制仍存在但需明确告知：Widevine L1 设备的密钥不出 TEE，若拿不到内容密钥，则只能播放，不能导出明文给下载/投屏；此时返回「该设备无法导出明文内容密钥」，而不是静默禁止。
+  - 兜底路径（P3 已落地）：Android 侧 `MediaCodec` 编码器 input Surface 接 ExoPlayer 解码输出 + `MediaMuxer` 重封装成明文 MP4，再由回环服务投屏（「解码后」）。
+  - 硬限制仍存在但需明确告知：Widevine L1 设备的密钥不出 TEE，若拿不到内容密钥，则解密后下载 / 直接投屏不可用，只能播放或走「解码后投屏」；代码返回明确提示而不是静默禁止。
 - 不做 DRM 破解 / L1 降级绕过；不使用第三方 CDM 破解工具。
 - 桌面端（Windows / Linux / macOS）**不实现 DRM 播放**，但字幕全平台可用；桌面遇到 DRM 片源仍提示在 Android 端观看。
 
@@ -33,17 +33,17 @@
 | --- | --- | --- |
 | Go core | `MediaDRM` / `MediaSubtitle` / `jsDRM` / `jsSubtitle` / `ProviderMedia` / `nativePlan` 全链路字段；`host.mediaCapabilities()`；回环 license POST 代理（`drm-license.bin`）；`skd://` 放行；DRM 清单跳过 `FilterHLSAds`；字幕回环代理并把 WebVTT 播放列表展开成单个 VTT；`ContentKeys` → `decryptedUrl` | 未实现 HLS SAMPLE-AES 分片实时解密；DASH MPD 分片 URL 不经回环改写（依赖 CDN 自带 `hdnts` 签名） |
 | Dart | `PlaybackDRM` / `PlaybackSubtitle` / `PlaybackPlan`；全平台 `SubtitleController`；播放设置面板「字幕」选项；`AndroidExoPlayer` 传 drm/subtitles、真实文本轨、`setSubtitleTrack`；mpv 侧 `SubtitleTrack.uri` 外挂字幕；DRM 时主动从 mpv 升级到 ExoPlayer 并锁定 fallback | 无 Dart 层字幕 overlay（由播放器原生渲染）；桌面 / iOS 不实现 DRM 播放 |
-| Kotlin | Media3 `DrmConfiguration`（Widevine / PlayReady）、`SubtitleConfiguration`、文本轨上报、`setSubtitle` 轨选择 | FairPlay / iOS 待定 |
+| Kotlin | Media3 `DrmConfiguration`（Widevine / PlayReady）、`SubtitleConfiguration`、文本轨上报、`setSubtitle` 轨选择；`DecodedCastExporter`（MediaCodec 编码 + MediaMuxer 明文 MP4）与 `startDecodedExport` / `stopDecodedExport` 命令 | FairPlay / iOS 待定；解码后导出当前只有视频轨，未接 AudioPlaybackCapture |
 | 模块 | `gagaoolala` 返回 `drm`（优先 DASH + Widevine）与 11 条 HLS 字幕轨 | 无明文 `ContentKeys`（L1 密钥不出 TEE），因此不产出 `decryptedUrl` |
-| 下载 / 投屏 | `app_cast.go` 与 `nativeDecrypt` 支持 `cencKey` / `DRM.ContentKeys` 明文导出；HLS 下载器把 DRM 拒绝改成明确提示 | 「解密后下载」需下载器改拉 `decryptedUrl`（本轮未接）；「解码后投屏」需 Android `MediaCodec` + `MediaMuxer` 兜底（后续阶段） |
+| 下载 / 投屏 | `app_cast.go` 与 `nativeDecrypt` 支持 `cencKey` / `DRM.ContentKeys` 明文导出；`transferDecryptedMedia` 让下载器改拉 `?decrypt=1` 明文 MP4；`castRegisterDecodedExport` 注册解码后明文 MP4 并按 Range 提供给 DLNA；HLS 下载器与投屏入口都给出明确提示 | 解码后导出需整段录完（MediaMuxer 的 moov 在文件末尾），不能实时镜像投屏 |
 
-**硬限制（必须如实告知）**：GagaOOLala 使用 Widevine L1 时内容密钥不出 TEE，模块拿不到 `ContentKeys`，`plan.DecryptedURL` 为空。此时只能本机播放，**不能**导出明文给下载 / 投屏；代码返回「该视频受 license-based DRM 保护且没有可导出的明文内容密钥」，而不是静默禁止。
+**硬限制（必须如实告知）**：GagaOOLala 使用 Widevine L1 时内容密钥不出 TEE，模块拿不到 `ContentKeys`，`plan.DecryptedURL` 为空。此时**不能**走「解密后下载 / 解密后直接投屏」，只能本机播放或先在 Android 端「解码后投屏」；代码返回「该视频受 license-based DRM 保护且没有可导出的明文内容密钥」/「请在 Android 端开启『解码后投屏』」，而不是静默禁止。
 
 验证命令（本机工具链）：
 
 ```bash
 # Go core（dsh-toolchain 的 Go 1.27.4，go.mod 要求 >= 1.26.10）
-cd native && go test ./core/ -run 'TestDRM|TestStream|TestCENC|TestCast' -count=1 -parallel 1
+cd native && go test ./core/ -run 'TestDRM|TestStream|TestCENC|TestCast|TestDecodedCastExport|TestDecryptedDownload' -count=1 -parallel 1
 # Dart
 dart analyze lib
 # Android（会触发 Flutter 全量编译）
@@ -421,8 +421,9 @@ if (Platform.isAndroid && planDrmScheme.isNotEmpty) {
 1. **已实现**：`MediaDRM.ContentKeys`（KID → 16 字节内容密钥）可用时，`nativeOpen` 把它并入 `session.cencKey`（`cencAuto` 保持 false，普通播放仍是密文），`nativeOpenPlayback` 产出 `plan.DecryptedURL = plan.URL + "?decrypt=1"`。`nativeServeDecrypted` 复用现有 CENC 明文导出链。
 2. **已实现（投屏）**：`app_cast.go` 的条件从 `len(media.CENCKey) > 0` 扩展为 `len(media.CENCKey) > 0 || media.DRM.HasClearKey()`；`nativeDecrypt` 会从 `DRM.DefaultKey()` 取密钥并置 `cencAuto = true`，`lanOrigin()` 把回环地址暴露到局域网，接收端拉到的是明文流。
 3. **已实现（提示，非静默禁止）**：`app_download_hls.go` 遇到 `skd://` / `SAMPLE-AES` / 非 identity `KEYFORMAT` 时，返回「该视频受 license-based DRM 保护且没有可导出的明文内容密钥，暂不能离线下载；请在线播放或投屏」。
-4. **未接（P3）**：下载器仍从 `resolveProviderMedia` 自己解析 HLS，没有改拉 `decryptedUrl`；「解码后导出」的 Android `MediaCodec` + `MediaMuxer` 兜底也尚未实现。
-5. **密钥来源**：当前只有模块 `drm.contentKeys` 一条路径；Android `MediaDrm` L3 回传 / clearkey license 属于后续阶段。L1 拿不到密钥时只影响下载 / 投屏，播放不受影响。
+4. **P3 已落地（解密后下载）**：`nativeDownloads.transfer()` 在 `option` 带 `cencKey` 或 `DRM.ContentKeys` 时改走 `transferDecryptedMedia()`：`nativeOpen` → `nativeDecrypt` → `<loopback>/<token>/<asset>.mp4?decrypt=1`，再把它当普通单文件 MP4 交给原下载器；清掉 `Playlist` / 密钥 / `DRM` / `Subtitles` 字段，保证落盘文件是明文且 `record.Key` 为空。断点续传指纹改用**原始上游地址**（`identityURL`），回环 token 变化不会误清空已下载文件。
+5. **P3 已落地（解码后投屏）**：L1 无明文密钥时 `castPlay` 返回「请在 Android 端开启『解码后投屏』」；Android 端 `DecodedCastExporter` 用 `MediaCodec.createInputSurface()` 接 ExoPlayer 解码输出，H.264 重编码后由 `MediaMuxer` 写入缓存目录明文 MP4。Dart 侧 `DecodedCastExport` 负责启动/结束录制并通过 `castRegisterDecodedExport` 注册到回环服务；`nativeServeLocalPlain` 用 `http.ServeContent` 支持 Range，`castPlay(command=play, token=...)` 直接把该明文流交给 DLNA 接收端。注册接口限定应用数据/缓存目录内的普通文件。
+6. **密钥来源**：当前只有模块 `drm.contentKeys` 一条路径；Android `MediaDrm` L3 回传 / clearkey license 属于后续阶段。L1 拿不到密钥时只影响「解密后」链路，播放不受影响。
 
 ---
 
@@ -505,8 +506,9 @@ class SubtitleController extends ChangeNotifier {
 已落地（可直接对照代码）：
 
 - **新增**：`native/core/media_drm.go`、`native/core/media_capabilities.go`、`native/core/media_drm_test.go`、`lib/subtitle_controller.dart`
-- **Go core**：`provider_media.go`、`module_script.go`、`provider_host.go`、`app_runtime.go`、`app_playback_routes.go`、`app_stream.go`、`app_stream_cenc.go`、`app_cast.go`、`app_download_hls.go`
-- **Dart**：`models.dart`、`android_exo_player.dart`、`ios_mpv_queue_player.dart`、`playback_session.dart`、`ui/player/playback_handle.dart`、`ui/player/playback_sheets.dart`
+- **P3 新增**：`native/core/app_download_drm.go`、`native/core/app_cast_export.go`、`native/core/app_cast_export_test.go`、`lib/decoded_cast_export.dart`、`android/app/src/main/kotlin/com/guoapp/DecodedCastExporter.kt`
+- **Go core**：`provider_media.go`、`module_script.go`、`provider_host.go`、`app_runtime.go`、`app_playback_routes.go`、`app_stream.go`、`app_stream_cenc.go`、`app_cast.go`、`app_downloads.go`、`app_download_transfer.go`、`app_download_hls.go`
+- **Dart**：`models.dart`、`android_exo_player.dart`、`ios_mpv_queue_player.dart`、`playback_session.dart`、`core_bridge.dart`、`download_export.dart`、`ui/player/cast_page.dart`、`ui/player/playback_handle.dart`、`ui/player/playback_sheets.dart`
 - **Kotlin**：`android/app/src/main/kotlin/com/guoapp/ExoPlayerBridge.kt`
 - **模块**：`guoapp-modules/gagaoolala/main.js`（v0.1.3）
 - **文档**：`docs/license-drm-subtitles.md`、`DEVELOPMENT.md`
@@ -515,7 +517,7 @@ class SubtitleController extends ChangeNotifier {
 
 - `app_stream_diagnostics.go`：现有 `nativeStreamTarget` 只取 URL path、不取 query，`ExpressPlayToken` 天然不落诊断日志，无需新增掩码。
 - `provider_web.go`：`prepareWebProviderMedia` / `finishProviderMedia` 直接返回 `media`，已保留全部 `ProviderMedia` 字段。
-- `core_bridge.dart` / `player_surface.dart`：字幕由播放器原生渲染，不需要 JSON 掩码或 Dart overlay。
+- `player_surface.dart`：字幕由播放器原生渲染，不需要 JSON 掩码或 Dart overlay。`core_bridge.dart` 的改动只涉及 P3 投屏 token 与解码导出注册命令，与字幕渲染无关。
 - `ios_av_player.dart` / `AVPlayerBridge.swift` / `native/module_example/jsexample`：iOS FairPlay 与示例模块按范围待定。
 
 ---
@@ -595,7 +597,7 @@ function playUrl(task) {
 | P0 数据通路 | Go core 结构体、jsMedia 转换、nativePlan、PlaybackPlan、DEVELOPMENT.md | `go test ./native/core/...`；`moduletool` 输出含 drm/subtitles 的 jsMedia 不丢字段 |
 | P1 回环代理 | license POST 代理、skd:// 放行、字幕清单代理、诊断掩码 | 用 curl 打 `127.0.0.1` 回环地址：m3u8 中 `skd://` 原样；POST license 返回与直连 ExpressPlay 一致 |
 | P2 Android + 全平台字幕 | Media3 DrmConfiguration + 字幕配置 + 文本轨上报 + `SubtitleController` 全平台（含 mpv `sub-file`/`sid`） | GagaOOLala Android 播放成功；Android/iOS/桌面字幕面板可切换 zh-Hans/en/关闭 |
-| P3 解密导出 | DRM 内容密钥 → `decryptedUrl` → 下载 / LAN 投屏 | DRM 片源可下载、可投屏；L1 无密钥时给出明确提示 |
+| P3 解密导出（已落地） | DRM 内容密钥 → `decryptedUrl` → 下载 / LAN 投屏；L1 无密钥时 Android `MediaCodec` + `MediaMuxer` 解码后导出 | `TestDecryptedDownloadIdentityIsStable`、`TestDecodedCastExportServesPlainMP4`；L1 无密钥时给出明确提示 |
 | P4 收尾 | iOS FairPlay 待定、桌面 DRM 提示、模块示例、回归测试与 CHANGELOG | 明文站源、固定密钥站源、本地文件、下载、投屏无回归 |
 
 ---

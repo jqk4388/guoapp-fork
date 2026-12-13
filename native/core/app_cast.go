@@ -337,21 +337,6 @@ func (engine *nativeEngine) castPlay(ctx context.Context, input nativeInput) (an
 	if _, _, valid := SplitProviderDramaID(input.Drama.ID); !valid {
 		return nil, errors.New("剧集信息无效")
 	}
-	task := Task{DramaID: input.Drama.ID, DramaTitle: input.Drama.Title, Chapter: input.Chapter, Index: input.Index}
-	resolved, err := engine.downloader.resolveProviderMedia(ctx, task)
-	if err != nil {
-		return nil, err
-	}
-	var media *ProviderMedia
-	for _, option := range nativePlaybackChoices(resolved, input.Quality).media {
-		if IsProviderHTTPMediaURL(option.URL) {
-			media = &option
-			break
-		}
-	}
-	if media == nil {
-		return nil, errors.New("站源未返回有效的播放地址")
-	}
 	stream, err := engine.streamServer()
 	if err != nil {
 		return nil, err
@@ -364,19 +349,50 @@ func (engine *nativeEngine) castPlay(ctx context.Context, input nativeInput) (an
 	if err != nil {
 		return nil, err
 	}
-	local, token := stream.nativeOpen(SourceFromDramaID(input.Drama.ID), *media)
+	var local, token string
+	exportToken := strings.TrimSpace(input.Token)
+	if exportToken != "" {
+		// 解码后投屏：Android 端用 MediaCodec + MediaMuxer 把已解码画面重新
+		// 封装成明文 MP4 并注册到回环服务，这里直接把明文流交给接收端。
+		local, err = stream.decodedExportURL(exportToken)
+		if err != nil {
+			return nil, err
+		}
+		token = exportToken
+	} else {
+		task := Task{DramaID: input.Drama.ID, DramaTitle: input.Drama.Title, Chapter: input.Chapter, Index: input.Index}
+		resolved, err := engine.downloader.resolveProviderMedia(ctx, task)
+		if err != nil {
+			return nil, err
+		}
+		var media *ProviderMedia
+		for _, option := range nativePlaybackChoices(resolved, input.Quality).media {
+			if IsProviderHTTPMediaURL(option.URL) {
+				media = &option
+				break
+			}
+		}
+		if media == nil {
+			return nil, errors.New("站源未返回有效的播放地址")
+		}
+		if media.DRM != nil && len(media.CENCKey) == 0 && !media.DRM.HasClearKey() {
+			// L1 Widevine 密钥不出 TEE：密文流给接收端也无法解码，明确引导到解码后投屏。
+			return nil, errors.New("该片源受 Widevine L1 保护，内容密钥不出 TEE；请在 Android 端开启「解码后投屏」后再投屏")
+		}
+		local, token = stream.nativeOpen(SourceFromDramaID(input.Drama.ID), *media)
+		// 去掉「DRM 禁止投屏」的限制：只要媒体带明文内容密钥（cencKey 或
+		// DRM.ContentKeys），投屏地址就输出解密后的明文流，接收端无需 DRM 能力。
+		if len(media.CENCKey) > 0 || media.DRM.HasClearKey() {
+			if err := stream.nativeDecrypt(ctx, token, *media); err != nil {
+				stream.nativeRelease(token)
+				return nil, err
+			}
+		}
+	}
 	localURL, err := url.Parse(local)
 	if err != nil {
 		stream.nativeRelease(token)
 		return nil, err
-	}
-	// 去掉「DRM 禁止投屏」的限制：只要媒体带明文内容密钥（cencKey 或
-	// DRM.ContentKeys），投屏地址就输出解密后的明文流，接收端无需 DRM 能力。
-	if len(media.CENCKey) > 0 || media.DRM.HasClearKey() {
-		if err := stream.nativeDecrypt(ctx, token, *media); err != nil {
-			stream.nativeRelease(token)
-			return nil, err
-		}
 	}
 	address := origin + localURL.EscapedPath()
 	contentType := "video/mp4"
@@ -385,7 +401,9 @@ func (engine *nativeEngine) castPlay(ctx context.Context, input nativeInput) (an
 	}
 	if wasActive {
 		_, _ = castInvoke(ctx, previous, "Stop")
-		stream.nativeRelease(previousToken)
+		if previousToken != token {
+			stream.nativeRelease(previousToken)
+		}
 	}
 	engine.cast.mu.Lock()
 	engine.cast.device, engine.cast.token, engine.cast.active = device, token, true
@@ -443,6 +461,17 @@ func (engine *nativeEngine) nativeCast(ctx context.Context, input nativeInput) (
 	}
 	if input.Command == "play" {
 		return engine.castPlay(ctx, input)
+	}
+	if input.Command == "exportDecoded" {
+		return engine.castRegisterDecodedExport(ctx, input)
+	}
+	if input.Command == "releaseDecoded" {
+		if token := strings.TrimSpace(input.Token); token != "" {
+			if stream, err := engine.streamServer(); err == nil {
+				stream.nativeRelease(token)
+			}
+		}
+		return true, nil
 	}
 	engine.cast.mu.Lock()
 	device, active := engine.cast.device, engine.cast.active

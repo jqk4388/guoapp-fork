@@ -695,7 +695,14 @@ func (manager *nativeDownloads) transfer(ctx context.Context, job nativeDownload
 		if err = ctx.Err(); err != nil {
 			break
 		}
-		result, err = manager.transferMedia(ctx, job, option)
+		// 解密后下载：站源交出明文内容密钥（cencKey 或 license DRM 的
+		// ContentKeys）时，改拉回环代理的 ?decrypt=1 明文 MP4，不再解析
+		// 原始加密清单。L1 Widevine 拿不到密钥时走原来的下载链并给出明确提示。
+		if len(option.CENCKey) > 0 || option.DRM.HasClearKey() {
+			result, err = manager.transferDecryptedMedia(ctx, job, option)
+		} else {
+			result, err = manager.transferMedia(ctx, job, option, "")
+		}
 		if err == nil {
 			return result, nil
 		}

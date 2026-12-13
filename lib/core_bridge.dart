@@ -205,7 +205,12 @@ abstract class AppRepository {
     Episode episode, {
     int quality = 0,
     double position = 0,
+    String castToken = '',
   }) async => throw AppFailure(tr('当前环境不支持投屏'));
+  // 解码后投屏：Android 端把解码后重新封装的明文 MP4 注册到回环服务。
+  Future<String> castRegisterDecodedExport(String file) async =>
+      throw AppFailure(tr('当前环境不支持投屏'));
+  Future<void> castReleaseDecodedExport(String token) async {}
   Future<CastStatus> castStatus() async => throw AppFailure(tr('当前环境不支持投屏'));
   Future<void> castControl(String command, {double position = 0}) async {}
   Future<void> cancelDanmaku() async {}
@@ -488,6 +493,7 @@ class NativeRepository extends AppRepository {
     Episode episode, {
     int quality = 0,
     double position = 0,
+    String castToken = '',
   }) async {
     await _call({
       'action': 'cast',
@@ -498,7 +504,24 @@ class NativeRepository extends AppRepository {
       'index': episode.number,
       'quality': quality,
       'startMs': (position * 1000).round(),
+      if (castToken.isNotEmpty) 'token': castToken,
     });
+  }
+
+  @override
+  Future<String> castRegisterDecodedExport(String file) async {
+    final result = await _call({
+      'action': 'cast',
+      'command': 'exportDecoded',
+      'file': file,
+    });
+    return result['token'] as String? ?? '';
+  }
+
+  @override
+  Future<void> castReleaseDecodedExport(String token) async {
+    if (token.isEmpty) return;
+    await _call({'action': 'cast', 'command': 'releaseDecoded', 'token': token});
   }
 
   @override

@@ -38,8 +38,13 @@ type nativeDownloadFileState struct {
 	Complete  bool   `json:"complete"`
 }
 
-func (manager *nativeDownloads) transferMedia(ctx context.Context, job nativeDownloadJob, media ProviderMedia) (nativeDownloadResult, error) {
+// identityURL 用于生成断点续传指纹。明文导出链路的 media.URL 是每次不同的
+// 回环 token 地址，必须传原始上游地址，否则每次重试都会误判为「换了片源」而清空已下载文件。
+func (manager *nativeDownloads) transferMedia(ctx context.Context, job nativeDownloadJob, media ProviderMedia, identityURL string) (nativeDownloadResult, error) {
 	ctx = providerMediaContext(ctx, media.Credentials)
+	if identityURL == "" {
+		identityURL = media.URL
+	}
 	bundle := nativeDownloadBundle{quality: media.Quality, playlists: map[string][]byte{}}
 	parsed, err := url.Parse(media.URL)
 	if err != nil || !IsProviderHTTPMediaURL(media.URL) {
@@ -57,7 +62,7 @@ func (manager *nativeDownloads) transferMedia(ctx context.Context, job nativeDow
 		bundle.assets = []nativeDownloadAsset{{address: media.URL, name: entry}}
 	}
 	directory := manager.jobDirectory(job)
-	identity := entry + "\x00" + media.URL + "\x00" + hex.EncodeToString(media.CENCKey) + "\x00" + hex.EncodeToString(media.PESKey) + "\x00" + strconv.Itoa(bundle.quality)
+	identity := entry + "\x00" + identityURL + "\x00" + hex.EncodeToString(media.CENCKey) + "\x00" + hex.EncodeToString(media.PESKey) + "\x00" + strconv.Itoa(bundle.quality)
 	if hls {
 		for _, asset := range bundle.assets {
 			identity += "\x00" + asset.address + "\x00" + string(asset.data)

@@ -25,9 +25,15 @@ Future<void> exportDownload(
   final plan = await repository.localPlayback(job.drama, job.episode);
   if (plan == null ||
       !plan.local ||
-      plan.decryptionKey.isNotEmpty ||
       path.extension(plan.url).toLowerCase() != '.mp4') {
     throw AppFailure(tr('第 {0} 集还没有处理成 mp4，暂时不能导出', [job.episode.number]));
+  }
+  // 去掉「DRM 一律禁止导出」的笼统限制：只有仍带密钥的本地密文文件才拦下，
+  // 解密后下载产出的明文 mp4（decryptionKey 为空）可以正常导出。
+  if (plan.decryptionKey.isNotEmpty) {
+    throw AppFailure(
+      tr('第 {0} 集仍是加密文件，请先解密后再导出', [job.episode.number]),
+    );
   }
   await AppDevice.exportVideo(
     plan.url,

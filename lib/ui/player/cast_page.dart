@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../app_language.dart';
 import '../../core_bridge.dart';
+import '../../decoded_cast_export.dart';
 import '../../media_controls.dart';
 import '../../models.dart';
 import '../../playback_session.dart';
@@ -151,6 +152,7 @@ class _CastPageState extends State<CastPage> {
   bool _polling = false;
   bool _leaving = false;
   bool _intent = true;
+  bool _exporting = false;
 
   PlaybackSession get _session => widget.session;
   List<Episode> get _episodes => _session.detail.episodes;
@@ -190,12 +192,24 @@ class _CastPageState extends State<CastPage> {
     _syncMedia();
     _pending = () async {
       try {
+        // 解码后投屏：已有 Android 端导出好的明文 MP4 时，直接交给回环服务。
+        var token = '';
+        final dramaId = _session.detail.drama.id;
+        final number = _episodes[index].number;
+        if (Platform.isAndroid && await DecodedCastExport.isReady(dramaId, number)) {
+          token = await DecodedCastExport.register(
+            _session.repository,
+            dramaId,
+            number,
+          );
+        }
         await _session.repository.castPlay(
           widget.device,
           _session.detail.drama,
           _episodes[index],
           quality: _session.quality,
           position: position,
+          castToken: token,
         );
         _started = true;
       } catch (error) {
@@ -336,6 +350,39 @@ class _CastPageState extends State<CastPage> {
     if (mounted) navigator.pop((_index, _position));
   }
 
+  bool _needsDecodedExport(String error) =>
+      Platform.isAndroid &&
+      (error.contains('Widevine') ||
+          error.contains('DRM') ||
+          error.contains('TEE') ||
+          error.contains('解码后投屏'));
+
+  Future<void> _startDecodedExport() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      await DecodedCastExport.start(
+        _session.detail.drama.id,
+        _episodes[_index].number,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            tr('已开始解码录制，请在本机以 1x 播完这一集后再回来投屏'),
+          ),
+        ),
+      );
+      await _exit();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _exporting = false;
+        _error = '$error';
+      });
+    }
+  }
+
   String get _label {
     if (_leaving) return tr('正在结束投屏…');
     if (_busy) return tr('正在连接「{0}」…', [widget.device.name]);
@@ -396,12 +443,31 @@ class _CastPageState extends State<CastPage> {
                           textAlign: TextAlign.center,
                         ),
                         Text(_label, style: muted),
-                        if (_error case final error?)
+                        if (_error case final error?) ...[
                           Text(
                             error,
                             textAlign: TextAlign.center,
                             style: TextStyle(color: colors.error),
                           ),
+                          if (_needsDecodedExport(error)) ...[
+                            Text(
+                              tr(
+                                '该片源受 Widevine L1 保护，密钥不出 TEE，密文流无法直接投屏。可先在本机解码录制成本地明文，再投屏。',
+                              ),
+                              textAlign: TextAlign.center,
+                              style: muted,
+                            ),
+                            FilledButton.icon(
+                              onPressed: _exporting ? null : _startDecodedExport,
+                              icon: const Icon(Icons.screen_share_rounded),
+                              label: Text(
+                                _exporting
+                                    ? tr('正在启动解码录制…')
+                                    : tr('解码后投屏'),
+                              ),
+                            ),
+                          ],
+                        ],
                         Slider(
                           value: shown,
                           max: max,

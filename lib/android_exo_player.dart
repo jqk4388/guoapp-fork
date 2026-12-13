@@ -142,6 +142,42 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
     return _disposed ? null : _id;
   }
 
+  /// 解码后投屏：把当前 ExoPlayer 解码后的画面交给原生
+  /// MediaCodec + MediaMuxer 重新封装成明文 MP4。
+  static Future<bool> startDecodedExport(
+    String path, {
+    int width = 1280,
+    int height = 720,
+    int frameRate = 30,
+    int bitRate = 4000000,
+  }) async {
+    for (final instance in _instances.values) {
+      if (instance._disposed || !instance._ready) continue;
+      return await _channel.invokeMethod<bool>('startDecodedExport', {
+            'id': instance._id,
+            'path': path,
+            'width': width,
+            'height': height,
+            'frameRate': frameRate,
+            'bitRate': bitRate,
+          }) ??
+          false;
+    }
+    return false;
+  }
+
+  static Future<bool> stopDecodedExport() async {
+    for (final instance in _instances.values) {
+      if (instance._disposed) continue;
+      final result = await _channel
+          .invokeMapMethod<String, Object?>('stopDecodedExport', {
+        'id': instance._id,
+      });
+      if (result?['ok'] == true) return true;
+    }
+    return false;
+  }
+
   void _onEvent(Map<Object?, Object?> event) {
     if (_disposed) return;
     switch (event['type']) {
