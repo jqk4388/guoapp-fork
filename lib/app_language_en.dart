@@ -321,6 +321,8 @@ const englishTexts = <String, String>{
   '剧集信息暂时不可用': 'Drama info is unavailable right now',
   '剧集已下架或不存在': 'This drama has been taken down or does not exist',
   '该剧集可能已被下架或删除。': 'This drama may have been taken down or removed.',
+  '该剧集受 Widevine DRM 保护，当前设备或播放引擎不支持，请在支持 Widevine 的 Android 设备上播放':
+      'This episode is protected by Widevine DRM, which this device or playback engine does not support. Play it on a Widevine-capable Android device.',
   '暂时没有可播放的集数': 'No playable episodes yet',
   '可以更新剧集信息后重试。': 'Update the drama info and try again.',
   '重试': 'Retry',

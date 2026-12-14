@@ -1299,11 +1299,23 @@ class PlaybackSession extends ChangeNotifier {
         if (plan.url.isEmpty) throw AppFailure(tr('站源未返回播放地址，请重试'));
         subtitles.setPlan(plan);
         _applySubtitleOverlay();
+        _diary(
+          '[Play] 线路 ${plan.routeIndex + 1}/${plan.routeCount} 清晰度 ${plan.quality} '
+          '外挂字幕 ${plan.subtitles.length} 引擎 ${player.platform.runtimeType} '
+          'DRM ${plan.drm?.scheme ?? "-"} ${Uri.tryParse(plan.url)?.path ?? plan.url}',
+        );
         // license-based DRM 需要 Android Media3 的 DrmConfiguration；
         // 当前是 mpv 时主动换成 ExoPlayer，并由切换流程自己完成打开。
         if (plan.hasDRM && _needsDRMEngineUpgrade) {
           await _activateDRMEngine(plan, position, index);
           return;
+        }
+        if (plan.hasDRM &&
+            plan.decryptionKey.isEmpty &&
+            player.platform is! AndroidExoPlayer) {
+          throw AppFailure(
+            tr('该剧集受 Widevine DRM 保护，当前设备或播放引擎不支持，请在支持 Widevine 的 Android 设备上播放'),
+          );
         }
         await _configure(player, plan);
         await _limitCache(player, !_engaged);
