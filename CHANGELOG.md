@@ -4,8 +4,8 @@
 
 ## 2.0.16+131
 
-- 设置新增「字幕」页：字号、字体、颜色、阴影、描边、上下左右边距与对齐方式，带实时预览；手机 / 平板 / 桌面 / 电视播放器的字幕叠层统一按该样式渲染（开发快照，请在实机查看界面）。
-- 修复支持 Widevine 的平板仍无法播放 GagaOOLala DRM 剧集：Widevine L1 要求画面落在 secure Surface 上，ExoPlayer 打开 DRM 片源时改为重新创建带 `setSecure(true)` SurfaceView 的播放器再播放（开发快照，需在实机验证）。
+- 设置新增「字幕」页：字号、字体、颜色、阴影、描边、上下左右边距与对齐方式，带实时预览；手机 / 平板 / 桌面 / 电视播放器的字幕叠层统一按该样式渲染。
+- 修复支持 Widevine 的平板仍无法播放 GagaOOLala DRM 剧集：Widevine L1 要求画面落在 secure Surface 上，ExoPlayer 打开 DRM 片源时改为重新创建带 `setSecure(true)` SurfaceView 的播放器再播放；Wi‑Fi 设置了手动代理时，ExoPlayer 访问本机回环代理（DASH 清单、分片与 license）的请求会被发给代理服务器而返回 502，现在回环地址固定直连，其余地址仍走系统代理。已在平板实机验证 DRM 剧集与电影可播放、有声音。
 - GagaOOLala 登录状态续期：播放期间每 20 分钟刷新一次账号状态，避免看完一部影片后登录失效；配套 GagaOOLala 模块 0.1.6 同步站点轮换的 PHPSESSID，只在站点明确返回未登录时才清除会话，播放接口返回登录类错误时提示「登录已过期，请重新登录」，许可证请求附带站点 Origin。
 
 ## 2.0.15+130

@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.util.SparseArray
 import android.view.Surface
 import androidx.annotation.OptIn
@@ -29,6 +30,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
@@ -36,6 +38,7 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -44,6 +47,11 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -321,7 +329,9 @@ private class ExoPlayerInstance(
     private var lastSpeedBps = 0L
 
     private val transferListener = object : TransferListener {
-        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+            if (isNetwork) Log.d("GuoTransfer", "${dataSpec.httpMethod} ${dataSpec.uri} pos=${dataSpec.position} len=${dataSpec.length}")
+        }
         override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
         override fun onBytesTransferred(
             source: DataSource,
@@ -342,8 +352,11 @@ private class ExoPlayerInstance(
         .setReadTimeoutMs(20_000)
         .setTransferListener(transferListener)
 
-    private val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        .setTransferListener(transferListener)
+    private val httpDataSourceFactory = DataSource.Factory {
+        ProxyAwareDataSource(LoopbackDataSource(transferListener), httpFactory.createDataSource())
+    }
+
+    private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
 
     private val player: ExoPlayer
     private var activeSurface: Surface? = null
@@ -423,7 +436,14 @@ private class ExoPlayerInstance(
 
         player = ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(dataSourceFactory)
+                    .setDrmSessionManagerProvider(
+                        DefaultDrmSessionManagerProvider().apply {
+                            setDrmHttpDataSourceFactory(httpDataSourceFactory)
+                        },
+                    ),
+            )
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
 
@@ -1154,6 +1174,16 @@ private class ExoPlayerInstance(
             player.prepare()
             return
         }
+        var cause: Throwable? = error
+        var failedUri: String? = null
+        while (cause != null) {
+            val exception = cause as? HttpDataSource.HttpDataSourceException
+            if (exception != null) {
+                failedUri = exception.dataSpec.uri.toString()
+                break
+            }
+            cause = cause.cause
+        }
         val detail = buildString {
             append(error.errorCodeName)
             error.message?.takeIf { it.isNotEmpty() }?.let {
@@ -1164,6 +1194,11 @@ private class ExoPlayerInstance(
                 append(" (")
                 append(it)
                 append(')')
+            }
+            failedUri?.let {
+                append(" [")
+                append(it)
+                append(']')
             }
         }
         emit(id, mapOf("type" to "error", "message" to detail))
@@ -1215,6 +1250,130 @@ private interface VideoSurfaceHost {
     fun setSize(width: Int, height: Int)
     fun resetCrop()
     fun release()
+}
+
+@OptIn(UnstableApi::class)
+private class ProxyAwareDataSource(
+    private val loopback: DataSource,
+    private val network: DataSource,
+) : DataSource {
+    private var active: DataSource? = null
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        loopback.addTransferListener(transferListener)
+        network.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        val source = if (isLoopbackHost(dataSpec.uri.host)) loopback else network
+        active = source
+        return source.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        checkNotNull(active).read(buffer, offset, length)
+
+    override fun getUri(): Uri? = active?.uri
+
+    override fun close() {
+        active?.close()
+        active = null
+    }
+
+    companion object {
+        fun isLoopbackHost(host: String?): Boolean =
+            host != null && (
+                host == "127.0.0.1" ||
+                    host.equals("localhost", ignoreCase = true) ||
+                    host == "::1" ||
+                    host == "[::1]"
+                )
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class LoopbackDataSource(private val transferListener: TransferListener) : DataSource {
+    private var connection: HttpURLConnection? = null
+    private var stream: InputStream? = null
+    private var spec: DataSpec? = null
+
+    override fun addTransferListener(listener: TransferListener) = Unit
+
+    override fun open(dataSpec: DataSpec): Long {
+        spec = dataSpec
+        val link = URL(dataSpec.uri.toString()).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        connection = link
+        link.connectTimeout = 15_000
+        link.readTimeout = 30_000
+        link.instanceFollowRedirects = false
+        link.requestMethod = when (dataSpec.httpMethod) {
+            DataSpec.HTTP_METHOD_GET -> "GET"
+            DataSpec.HTTP_METHOD_POST -> "POST"
+            else -> throw IOException("Unsupported loopback method")
+        }
+        for (entry in dataSpec.httpRequestHeaders.entries) {
+            for (value in entry.value) {
+                link.setRequestProperty(entry.key, value.toString())
+            }
+        }
+        val body = dataSpec.httpBody
+        if (body != null) {
+            link.doOutput = true
+            link.setFixedLengthStreamingMode(body.size)
+            link.outputStream.use { it.write(body) }
+        }
+        if (dataSpec.position > 0) {
+            link.setRequestProperty("Range", "bytes=${dataSpec.position}-")
+        }
+        val code = link.responseCode
+        if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+            link.errorStream?.close()
+            throw IOException("Loopback HTTP $code")
+        }
+        stream = link.inputStream
+        val total = if (code == HttpURLConnection.HTTP_PARTIAL) contentRangeTotal(link) else link.contentLengthLong
+        val remaining = if (total < 0) C.LENGTH_UNSET.toLong() else total - dataSpec.position
+        if (code == HttpURLConnection.HTTP_OK && dataSpec.position > 0) {
+            var skipped = 0L
+            while (skipped < dataSpec.position) {
+                val n = stream!!.skip(dataSpec.position - skipped)
+                if (n <= 0) throw IOException("Loopback skip failed")
+                skipped += n
+            }
+        }
+        transferListener.onTransferStart(this, dataSpec, false)
+        return remaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        val n = stream!!.read(buffer, offset, length)
+        if (n == -1) return C.RESULT_END_OF_INPUT
+        transferListener.onBytesTransferred(this, spec!!, false, n)
+        return n
+    }
+
+    override fun getUri(): android.net.Uri? = spec?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = connection?.headerFields ?: emptyMap()
+
+    override fun close() {
+        if (stream != null) {
+            transferListener.onTransferEnd(this, spec!!, false)
+        }
+        stream?.close()
+        connection?.disconnect()
+        stream = null
+        connection = null
+        spec = null
+    }
+
+    private fun contentRangeTotal(link: HttpURLConnection): Long {
+        val range = link.getHeaderField("Content-Range") ?: return -1
+        val slash = range.toString().lastIndexOf('/')
+        if (slash < 0) return -1
+        return range.substring(slash + 1).toLongOrNull() ?: -1
+    }
 }
 
 private class ProducerSurfaceHost(
