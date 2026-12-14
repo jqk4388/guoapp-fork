@@ -233,6 +233,66 @@ func TestDRMSubtitlePlaylistIsFlattenedToSingleVTT(t *testing.T) {
 	}
 }
 
+func TestDASHManifestSegmentsProxyThroughLoopback(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/videos/e8/movie.mpd":
+			w.Header().Set("Content-Type", "application/dash+xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><MPD type="static"><Period id="p"><AdaptationSet mimeType="video/mp4"><SegmentTemplate media="video/dash/segment_$Number$.m4s" initialization="video/dash/init.mp4"/></AdaptationSet></Period></MPD>`)
+		case "/videos/e8/video/dash/init.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = io.WriteString(w, "init")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	engine := &nativeEngine{downloader: &Downloader{client: upstream.Client()}}
+	choice := nativePlaybackChoices(ProviderMedia{
+		URL: upstream.URL + "/videos/e8/movie.mpd",
+		DRM: &MediaDRM{Scheme: DRMSchemeWidevine, LicenseURL: upstream.URL + "/license"},
+	}, 0)
+	plan, err := engine.nativeOpenPlayback(context.Background(), choice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.nativeReleasePlayback(plan.Session)
+	if !strings.HasSuffix(plan.URL, ".mpd") {
+		t.Fatalf("DASH 清单回环地址应以 .mpd 结尾，实际 %q", plan.URL)
+	}
+	response, err := http.Get(plan.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	text := string(body)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("manifest status=%d body=%q", response.StatusCode, text)
+	}
+	if !strings.HasPrefix(response.Header.Get("Content-Type"), "application/dash+xml") {
+		t.Fatalf("清单 Content-Type 应为 application/dash+xml，实际 %q", response.Header.Get("Content-Type"))
+	}
+	split := strings.LastIndex(plan.URL, "/")
+	wantBase := "<BaseURL>" + plan.URL[:split] + "/" + nativeDASHPathPrefix + "/</BaseURL><Period"
+	if !strings.Contains(text, wantBase) {
+		t.Fatalf("清单应注入回环 BaseURL %q，实际 %s", wantBase, text)
+	}
+	segment, err := http.Get(plan.URL[:split] + "/" + nativeDASHPathPrefix + "/video/dash/init.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	segmentBody, _ := io.ReadAll(segment.Body)
+	_ = segment.Body.Close()
+	if segment.StatusCode != http.StatusOK || string(segmentBody) != "init" {
+		t.Fatalf("分片应经回环转发到上游，status=%d body=%q", segment.StatusCode, string(segmentBody))
+	}
+	if !strings.HasPrefix(segment.Header.Get("Content-Type"), "video/mp4") {
+		t.Fatalf("分片 Content-Type 应为 video/mp4，实际 %q", segment.Header.Get("Content-Type"))
+	}
+}
+
 func TestDRMSchemeValidation(t *testing.T) {
 	if err := (&MediaDRM{Scheme: "unknown", LicenseURL: "https://example.com/license"}).Validate(); err == nil {
 		t.Fatal("未知 DRM 方案应被拒绝")

@@ -77,6 +77,9 @@ type nativeStreamSession struct {
 	drmCertificateAsset string
 	subtitleAssets      []string
 	playlistProvided    bool
+	// dashBase 是 DASH 清单上游目录地址；非空表示清单已注入回环 BaseURL，
+	// 播放器随后按 {origin}/{token}/dash/<相对路径> 请求分片。
+	dashBase string
 	// decodedExport 非空表示该会话是「解码后投屏」使用的明文导出流。
 	decodedExport string
 }
@@ -262,16 +265,26 @@ func (stream *nativeStreamServer) nativeOpen(source string, media ProviderMedia)
 	stream.sessions[token] = session
 	stream.mu.Unlock()
 	entry := nativeStreamAsset{kind: "media", address: media.URL, contentType: "video/mp4"}
-	parsedURL, parseErr := url.Parse(media.URL)
-	isHLS := media.Playlist != "" || (parseErr == nil && strings.HasSuffix(strings.ToLower(parsedURL.Path), ".m3u8"))
+	lowerPath := ""
+	if parsedURL, parseErr := url.Parse(media.URL); parseErr == nil {
+		lowerPath = strings.ToLower(parsedURL.Path)
+	}
+	isHLS := media.Playlist != "" || strings.HasSuffix(lowerPath, ".m3u8")
+	isDASH := strings.HasSuffix(lowerPath, ".mpd")
 	if isHLS {
 		entry.contentType = "application/vnd.apple.mpegurl"
+	}
+	if isDASH {
+		entry.contentType = "application/dash+xml"
 	}
 	if media.Playlist != "" {
 		entry.data = []byte(media.Playlist)
 		entry.contentType = "application/vnd.apple.mpegurl"
+		if strings.Contains(strings.TrimSpace(strings.TrimPrefix(media.Playlist, "\ufeff")), "<MPD") {
+			entry.contentType = "application/dash+xml"
+		}
 	}
-	if isHLS || strings.Contains(entry.contentType, "mpegurl") {
+	if isHLS || isDASH || strings.Contains(entry.contentType, "mpegurl") || strings.Contains(entry.contentType, "dash+xml") {
 		entry.kind = "entry_playlist"
 	}
 	stream.registerDRMAssets(token, session, media.DRM)
@@ -300,13 +313,15 @@ func (stream *nativeStreamServer) nativeAsset(token string, session *nativeStrea
 	extension := ".ts"
 	if parsed, err := url.Parse(asset.address); err == nil {
 		switch candidate := strings.ToLower(path.Ext(parsed.Path)); candidate {
-		case ".m3u8", ".ts", ".m4s", ".mp4", ".aac", ".m4a", ".mp3", ".vtt", ".webvtt", ".key":
+		case ".m3u8", ".ts", ".m4s", ".mpd", ".mp4", ".aac", ".m4a", ".mp3", ".vtt", ".webvtt", ".key":
 			extension = candidate
 		}
 	}
 	switch asset.contentType {
 	case "application/vnd.apple.mpegurl":
 		extension = ".m3u8"
+	case "application/dash+xml":
+		extension = ".mpd"
 	case "application/octet-stream":
 		extension = ".key"
 	case "video/mp4":
@@ -422,7 +437,7 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		return
 	}
 	parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
-	if len(parts) != 2 {
+	if len(parts) < 2 {
 		http.NotFound(writer, request)
 		return
 	}
@@ -438,6 +453,9 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	}
 	session.mu.Lock()
 	asset, found := session.assets[parts[1]]
+	if !found {
+		asset, found = session.dashPathAssetLocked(parts)
+	}
 	session.mu.Unlock()
 	info := nativeStreamDiagnostic{session: session.diagnosticID, asset: asset.kind, source: session.source}
 	if !found {
@@ -479,7 +497,9 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 		asset.data = nil
 	}
 	if len(asset.data) > 0 {
-		if strings.Contains(asset.contentType, "mpegurl") {
+		if strings.Contains(asset.contentType, "dash+xml") {
+			stream.nativeServeDashManifest(writer, request, session, parts[0], asset.address, asset.data)
+		} else if strings.Contains(asset.contentType, "mpegurl") {
 			body, err := stream.nativeRewrite(parts[0], session, string(asset.data), asset.address)
 			if err != nil {
 				stream.nativeLog(info, "playlist_rewrite", asset.address, "kind="+nativePlaylistKind(string(asset.data))+" error="+nativeStreamError(err), 0, "")
@@ -495,7 +515,7 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 			if asset.etag != "" {
 				writer.Header().Set("ETag", asset.etag)
 			}
-			http.ServeContent(writer, request, parts[1], time.Time{}, bytes.NewReader(asset.data))
+			http.ServeContent(writer, request, parts[len(parts)-1], time.Time{}, bytes.NewReader(asset.data))
 		}
 		return
 	}
@@ -549,12 +569,16 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	contentIsMP4 := strings.Contains(contentType, "video/mp4")
 	playlist := strings.Contains(contentType, "mpegurl") ||
 		(strings.HasSuffix(strings.ToLower(finalURL.Path), ".m3u8") && !contentIsMP4)
+	manifest := strings.Contains(contentType, "dash+xml") || strings.HasSuffix(strings.ToLower(finalURL.Path), ".mpd")
 	reader := bufio.NewReader(response.Body)
 	if request.Method == http.MethodGet {
 		peek, _ := reader.Peek(512)
-		bodyIsPlaylist := strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(string(peek), "\ufeff")), "#EXTM3U")
+		head := strings.TrimSpace(strings.TrimPrefix(string(peek), "\ufeff"))
+		bodyIsPlaylist := strings.HasPrefix(head, "#EXTM3U")
 		if bodyIsPlaylist {
 			playlist = true
+		} else if strings.Contains(head, "<MPD") {
+			manifest = true
 		} else if contentIsMP4 {
 			playlist = false
 		}
@@ -562,6 +586,26 @@ func (stream *nativeStreamServer) nativeServe(writer http.ResponseWriter, reques
 	if playlist && request.Method == http.MethodHead {
 		writer.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	if manifest && request.Method == http.MethodHead {
+		writer.Header().Set("Content-Type", "application/dash+xml")
+		writer.WriteHeader(http.StatusOK)
+		return
+	}
+	if manifest && request.Method == http.MethodGet {
+		body, err := io.ReadAll(io.LimitReader(reader, 4<<20+1))
+		if err != nil || len(body) > 4<<20 {
+			stream.nativeLogError(info, "manifest_read_failed", finalURL.String(), err, contentType)
+			http.Error(writer, "播放清单过大或读取失败", http.StatusBadGateway)
+			return
+		}
+		if !strings.Contains(strings.TrimPrefix(string(body), "\ufeff"), "<MPD") {
+			stream.nativeLog(info, "manifest_invalid", finalURL.String(), "", 0, contentType)
+			http.Error(writer, "播放清单无效", http.StatusBadGateway)
+			return
+		}
+		stream.nativeServeDashManifest(writer, request, session, parts[0], finalURL.String(), body)
 		return
 	}
 	if playlist && request.Method == http.MethodGet {
@@ -799,6 +843,58 @@ func (stream *nativeStreamServer) drmCertificateURL(token string, drm *MediaDRM)
 		}
 	}
 	return drm.certificateURLForPlayer()
+}
+
+const nativeDASHPathPrefix = "dash"
+
+var nativeDASHBaseURLPattern = regexp.MustCompile(`(?is)<BaseURL\b[^>]*>.*?</BaseURL>`)
+
+// dashPathAssetLocked 把播放器按清单 BaseURL 请求的 {token}/dash/<相对路径>
+// 还原成上游分片地址。调用方需持有 session.mu。
+func (session *nativeStreamSession) dashPathAssetLocked(parts []string) (nativeStreamAsset, bool) {
+	if len(parts) < 3 || parts[1] != nativeDASHPathPrefix || session.dashBase == "" {
+		return nativeStreamAsset{}, false
+	}
+	base, err := url.Parse(session.dashBase)
+	if err != nil {
+		return nativeStreamAsset{}, false
+	}
+	relative, err := url.Parse(strings.Join(parts[2:], "/"))
+	if err != nil {
+		return nativeStreamAsset{}, false
+	}
+	contentType := "video/mp4"
+	switch strings.ToLower(path.Ext(relative.Path)) {
+	case ".m4a", ".aac":
+		contentType = "audio/mp4"
+	case ".vtt", ".webvtt":
+		contentType = "text/vtt"
+	}
+	return nativeStreamAsset{kind: "segment", address: base.ResolveReference(relative).String(), contentType: contentType}, true
+}
+
+// nativeServeDashManifest 在 DASH 清单第一个 Period 之前注入回环 BaseURL，
+// 让 SegmentTemplate / Initialization 的相对地址经由本机代理转发；
+// 上游清单目录记入 session.dashBase，供分片请求还原。
+func (stream *nativeStreamServer) nativeServeDashManifest(writer http.ResponseWriter, request *http.Request, session *nativeStreamSession, token, address string, body []byte) {
+	text := strings.TrimPrefix(string(body), "\ufeff")
+	if index := strings.Index(text, "<Period"); index >= 0 {
+		head := nativeDASHBaseURLPattern.ReplaceAllString(text[:index], "")
+		prefix := session.origin
+		if host := request.Host; host != "" {
+			prefix = "http://" + host
+		}
+		text = head + "<BaseURL>" + prefix + "/" + token + "/" + nativeDASHPathPrefix + "/</BaseURL>" + text[index:]
+	}
+	if index := strings.LastIndex(address, "/"); index > 0 {
+		session.mu.Lock()
+		session.dashBase = address[:index+1]
+		session.mu.Unlock()
+	}
+	writer.Header().Set("Content-Type", "application/dash+xml")
+	if request.Method == http.MethodGet {
+		_, _ = io.WriteString(writer, text)
+	}
 }
 
 // nativeServeLicense 转发 DRM 许可证挑战（二进制 POST body），注入模块给出的

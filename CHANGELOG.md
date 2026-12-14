@@ -2,6 +2,13 @@
 
 每个版本一节，标题为 `pubspec.yaml` 中的完整版本号。发布工作流会把对应一节写入 GitHub Release 说明。
 
+## 2.0.14+129
+
+- 修复 GagaOOLala 无声音：主清单的音频与字幕是独立的 `#EXT-X-MEDIA` 渲染，之前把纯视频子清单当作线路直接播放，导致 2.0.13 起没有声音。配套 GagaOOLala 模块 0.1.5 为每档分辨率合成一份「视频层 + 音频 + 字幕渲染」的主清单交给回环代理改写，1080/720/480/360/240 各线路均带声音。
+- 修复 GagaOOLala 字幕失效：每条线路都附带外挂字幕列表，切到任一档位 `plan.subtitles` 都完整（简体中文默认），合成主清单同时保留 11 条内嵌字幕渲染供播放器直接选择，不再只显示「内嵌字幕」而没有画面。
+- 修复 GagaOOLala 连续剧（DRM 剧集）无法播放：core 回环代理新增 DASH 清单（`.mpd`）透传与改写，注入回环 `BaseURL` 让 `SegmentTemplate` 的 `init.mp4` / `segment_N.m4s` 走本地代理，MPD 内嵌的字幕 `BaseURL` 原样保留；Widevine license 继续走原有 `drm-license.bin` 转发，Android Media3 以 DashMediaSource + DrmConfiguration 播放。
+- 模块可用 `playlist` 字段为每条线路内联主清单，core 据此判定 HLS / DASH 清单类型并按主清单地址改写子资源（开发快照，DRM 连续剧需在 Android 实机验证）。
+
 ## 2.0.13+128
 
 - 字幕真正显示在画面上：新增全平台 `SubtitleOverlay`，外挂 WebVTT / SRT 由 Dart 解析并按播放位置二分查找当前字幕行；Android ExoPlayer 的 `onCues` 文本作为内嵌轨兜底。切换字幕立即重新加载对应语言，不再只有设置列表没有画面效果。
