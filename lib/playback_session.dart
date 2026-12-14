@@ -21,6 +21,7 @@ import 'playback_preferences.dart';
 import 'playback_preloader.dart';
 import 'playback_recovery.dart';
 import 'subtitle_controller.dart';
+import 'subtitle_overlay.dart';
 
 final _mpvHardwareLog = RegExp(
   r'hwdec|videotoolbox|hardware decod|software decoding|CVOpenGLESTexture',
@@ -104,6 +105,7 @@ class PlaybackSession extends ChangeNotifier {
       ..setMergeWindow(preferences.danmakuMerge)
       ..setBlockedWords(preferences.danmakuWords);
     subtitles.addListener(notifyListeners);
+    subtitleOverlay.addListener(notifyListeners);
     store.addListener(_accessChanged);
     store.addListener(_syncDanmakuOptions);
     store.addListener(_syncMedia);
@@ -161,6 +163,7 @@ class PlaybackSession extends ChangeNotifier {
         _completed(completed);
       }),
       stream.position.listen((position) {
+        subtitleOverlay.updatePosition(position.inMilliseconds / 1000);
         if (!_closed && _openedIndex == _index && position > Duration.zero) {
           if (!_isUnexpectedPositionDrop(position)) {
             _resumePosition = position.inMilliseconds / 1000;
@@ -204,6 +207,18 @@ class PlaybackSession extends ChangeNotifier {
         _notify();
         unawaited(_logVideoOutput(parameters));
       }),
+      // ExoPlayer 的文本输出以 cues 事件上报，交给 Dart overlay 渲染内嵌字幕轨；
+      // 视频轨分辨率以 videoQualities 上报，用于无缝切换清晰度。
+      if (player.platform case final AndroidExoPlayer exo) ...[
+        exo.cueStream.listen(subtitleOverlay.setNativeText),
+        exo.qualityStream.listen((values) {
+          _nativeQualities = values;
+          if (_quality > 0 && values.contains(_quality)) {
+            unawaited(exo.setVideoQuality(_quality).catchError((Object _) {}));
+          }
+          _notify();
+        }),
+      ],
     ]);
   }
 
@@ -323,6 +338,8 @@ class PlaybackSession extends ChangeNotifier {
   bool _engineFellBack = false;
   /// 全平台字幕控制器：内嵌轨 + 外挂轨统一选择。
   final SubtitleController subtitles = SubtitleController();
+  /// 画面字幕渲染：外挂 VTT/SRT 由 Dart 解析，播放器 cues 作为内嵌轨兜底。
+  final SubtitleOverlayController subtitleOverlay = SubtitleOverlayController();
   late final DanmakuController danmaku;
   late final PlaybackLoader _loader;
   late final PlaybackPreloader _preloader;
@@ -419,8 +436,36 @@ class PlaybackSession extends ChangeNotifier {
       player.platform is! AndroidExoPlayer;
 
   /// 供播放设置面板调用：切换字幕（关闭 / 自动 / 内嵌轨 / 外挂轨）。
-  Future<void> selectSubtitle(SubtitleChoice choice) =>
-      subtitles.select(choice, player);
+  Future<void> selectSubtitle(SubtitleChoice choice) async {
+    await subtitles.select(choice, player);
+    _applySubtitleOverlay();
+  }
+
+  /// 当前字幕选择的可读名称，供平板 / 电视的字幕按钮显示。
+  String get subtitleLabel {
+    for (final option in subtitles.options) {
+      if (option.id == subtitles.selectedId) return option.label;
+    }
+    return tr('字幕');
+  }
+
+  bool get subtitlesAvailable => subtitles.hasTracks;
+
+  /// 把当前字幕选择同步到画面渲染；切换后立即重新加载对应语言的字幕。
+  void _applySubtitleOverlay() {
+    SubtitleChoice? choice;
+    for (final option in subtitles.options) {
+      if (option.id == subtitles.selectedId) {
+        choice = option;
+        break;
+      }
+    }
+    if (choice == null || choice.kind != SubtitleChoiceKind.external) {
+      unawaited(subtitleOverlay.load(null));
+      return;
+    }
+    unawaited(subtitleOverlay.load(choice.external));
+  }
 
   double _openedAt = 0;
   double _speed = 1;
@@ -478,8 +523,14 @@ class PlaybackSession extends ChangeNotifier {
   int get sleepMinutes => _sleepMinutes;
   bool get sleepAtEpisodeEnd => _sleepAtEpisodeEnd;
   int get quality => _quality;
+  List<int> _nativeQualities = const [];
+
+  /// 清晰度档位 = 站源声明（主清单变体 / Representation）+ Android 播放器实际上报的视频轨。
+  List<int> get qualities => <int>{
+    ...?_plan?.qualities,
+    ..._nativeQualities,
+  }.toList()..sort((a, b) => b.compareTo(a));
   bool get local => _plan?.local == true;
-  List<int> get qualities => _plan?.qualities ?? const [];
   bool get danmakuSupported =>
       _plan?.hasDanmaku == true || SourceSite.byId(detail.drama.source).danmaku;
   bool get danmakuEnabled => _danmakuEnabled;
@@ -1247,6 +1298,7 @@ class PlaybackSession extends ChangeNotifier {
         }
         if (plan.url.isEmpty) throw AppFailure(tr('站源未返回播放地址，请重试'));
         subtitles.setPlan(plan);
+        _applySubtitleOverlay();
         // license-based DRM 需要 Android Media3 的 DrmConfiguration；
         // 当前是 mpv 时主动换成 ExoPlayer，并由切换流程自己完成打开。
         if (plan.hasDRM && _needsDRMEngineUpgrade) {
@@ -1638,6 +1690,7 @@ class PlaybackSession extends ChangeNotifier {
     _player = next;
     _bind();
     subtitles.setPlan(plan);
+    _applySubtitleOverlay();
     _notify();
     var failed = false;
     try {
@@ -2141,6 +2194,15 @@ class PlaybackSession extends ChangeNotifier {
       return;
     }
     _notify();
+    // 主清单自带多档视频轨时用 TrackSelectionOverride 无缝切换，
+    // 不重新 open 地址，DRM license 会话和播放进度都不中断。
+    final platform = player.platform;
+    if (platform is AndroidExoPlayer &&
+        (_nativeQualities.contains(value) ||
+            value == 0 && _nativeQualities.isNotEmpty)) {
+      await platform.setVideoQuality(value);
+      return;
+    }
     await play(
       _index,
       position: currentPosition,
@@ -2332,6 +2394,7 @@ class PlaybackSession extends ChangeNotifier {
   void dispose() {
     if (_disposal != null) return;
     subtitles.removeListener(notifyListeners);
+    subtitleOverlay.removeListener(notifyListeners);
     _disposal = _disposeSession();
     unawaited(_disposal);
     super.dispose();
@@ -2389,6 +2452,7 @@ class PlaybackSession extends ChangeNotifier {
       }
       await progress.catchError((Object _) {});
     } finally {
+      subtitleOverlay.dispose();
       if (Platform.isMacOS || Platform.isLinux) {
         _exitTrackedSessions.remove(this);
       }

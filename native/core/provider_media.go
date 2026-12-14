@@ -24,6 +24,10 @@ type ProviderMedia struct {
 	DRM         *MediaDRM
 	Subtitles   []MediaSubtitle
 	Quality     int
+	// Qualities 由站源从主清单（HLS #EXT-X-STREAM-INF / DASH Representation）
+	// 声明可选分辨率高度，供 Dart 清晰度面板与 Android 轨选择使用。
+	// 与 Variants 不同，它不改变播放地址，只是声明同一个清单里的档位。
+	Qualities   []int
 	Variants    []ProviderMedia
 }
 

@@ -16,6 +16,7 @@ import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.media3.common.C
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -137,6 +138,13 @@ class ExoPlayerBridge(
             "setSubtitle" -> withInstance(call, result) { instance ->
                 val index = call.argument<Number>("index")?.toInt() ?: -1
                 instance.selectTextTrack(index)
+                result.success(null)
+            }
+            // 清晰度切换：DASH/HLS 主清单自带多档视频轨时，用 TrackSelectionOverride
+            // 无缝切换，不重新 open 播放地址（DRM 会话不中断）。
+            "setVideoQuality" -> withInstance(call, result) { instance ->
+                val height = call.argument<Number>("height")?.toInt() ?: 0
+                instance.selectVideoQuality(height)
                 result.success(null)
             }
             // 解码后投屏：把 ExoPlayer 解码后的画面交给 MediaCodec + MediaMuxer
@@ -346,6 +354,15 @@ private class ExoPlayerInstance(
     private var currentTag: String? = null
     // onTracksChanged 收集的文本轨（内嵌 + 外挂），按上报顺序与 Dart 侧索引对应。
     private var textTrackGroups: List<Pair<TrackGroup, Int>> = emptyList()
+    // onTracksChanged 收集的视频轨档位，用于 ExoPlayer 内无缝切换分辨率。
+    private var videoQualityGroups: List<VideoQualityTrack> = emptyList()
+
+    private data class VideoQualityTrack(
+        val group: TrackGroup,
+        val trackIndex: Int,
+        val height: Int,
+        val bitrate: Int,
+    )
     private var hasPlayableVideoTrack = false
     private var unsupportedVideoReported = false
     private var videoFrameObserved = false
@@ -777,6 +794,25 @@ private class ExoPlayerInstance(
         player.trackSelectionParameters = builder.build()
     }
 
+    /** height: <=0 恢复自动；>0 锁定对应高度的视频轨（DRM 会话不中断）。 */
+    fun selectVideoQuality(height: Int) {
+        if (disposed) return
+        val builder = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        if (height > 0) {
+            val target = videoQualityGroups
+                .filter { it.height == height }
+                .maxByOrNull { it.bitrate }
+            if (target != null) {
+                builder.setOverrideForType(
+                    TrackSelectionOverride(target.group, target.trackIndex)
+                )
+            }
+        }
+        player.trackSelectionParameters = builder.build()
+    }
+
     private fun shouldPollProgress(): Boolean {
         return !disposed && (player.isPlaying || player.playbackState == Player.STATE_BUFFERING)
     }
@@ -808,6 +844,8 @@ private class ExoPlayerInstance(
     private fun resetVideoTrackState() {
         cancelFirstFrameWatchdog()
         hasPlayableVideoTrack = false
+        textTrackGroups = emptyList()
+        videoQualityGroups = emptyList()
         unsupportedVideoReported = false
         videoFrameObserved = false
         val counters = player.videoDecoderCounters
@@ -969,6 +1007,17 @@ private class ExoPlayerInstance(
         emitVideoSize(videoSize)
     }
 
+    // ExoPlayer 不把文本轨渲染到视频 Surface，必须把 cues 交给 Dart 叠层显示。
+    override fun onCues(cueGroup: CueGroup) {
+        if (disposed) return
+        val text = cueGroup.cues
+            .mapNotNull { cue ->
+                cue.text?.toString()?.trim()?.takeIf { value -> value.isNotEmpty() }
+            }
+            .joinToString("\n")
+        emit(id, mapOf("type" to "cues", "text" to text))
+    }
+
     override fun onTracksChanged(tracks: Tracks) {
         if (disposed) return
         var hasAnyVideo = false
@@ -977,6 +1026,7 @@ private class ExoPlayerInstance(
         val unsupportedVideoCodecs = LinkedHashSet<String>()
         val textTracks = ArrayList<Map<String, Any?>>()
         val collectedGroups = ArrayList<Pair<TrackGroup, Int>>()
+        val collectedVideoGroups = ArrayList<VideoQualityTrack>()
         for (group in tracks.groups) {
             when (group.type) {
                 C.TRACK_TYPE_VIDEO -> {
@@ -989,6 +1039,21 @@ private class ExoPlayerInstance(
                             group.getTrackFormat(i).sampleMimeType
                                 ?.takeIf { it.isNotEmpty() }
                                 ?.let { unsupportedVideoCodecs.add(it) }
+                        }
+                    }
+                    for (i in 0 until group.length) {
+                        val format = group.getTrackFormat(i)
+                        if (format.sampleMimeType?.startsWith("image/") == true) continue
+                        val height = format.height
+                        if (height > 0) {
+                            collectedVideoGroups.add(
+                                VideoQualityTrack(
+                                    group.mediaTrackGroup,
+                                    i,
+                                    height,
+                                    if (format.bitrate > 0) format.bitrate else 0,
+                                )
+                            )
                         }
                     }
                 }
@@ -1014,6 +1079,11 @@ private class ExoPlayerInstance(
             }
         }
         textTrackGroups = collectedGroups
+        videoQualityGroups = collectedVideoGroups
+        val videoQualities = collectedVideoGroups
+            .map { it.height }
+            .distinct()
+            .sortedDescending()
         hasPlayableVideoTrack = hasPlayableVideo
         if (hasAnyVideo && !hasPlayableVideo) {
             cancelFirstFrameWatchdog()
@@ -1035,6 +1105,7 @@ private class ExoPlayerInstance(
                 "hasVideo" to hasPlayableVideo,
                 "hasAudio" to hasAudio,
                 "textTracks" to textTracks,
+                "videoQualities" to videoQualities,
             ),
         )
         emitVideoSize(player.videoSize)

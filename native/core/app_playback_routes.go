@@ -27,7 +27,15 @@ func nativePlaybackChoices(media ProviderMedia, quality int) nativePlaybackChoic
 	choice := nativePlaybackChoice{qualities: []int{}}
 	seen := map[string]bool{}
 	qualities := map[int]bool{}
-	for _, option := range append([]ProviderMedia{media}, media.Variants...) {
+	variantQualities := map[int]bool{}
+	// 站源可从主清单声明档位（同一个 URL 里的 HLS 变体 / DASH Representation）。
+	// 这类档位由播放器轨选择切换，不作为独立 playback route。
+	for _, value := range media.Qualities {
+		if value > 0 {
+			qualities[value] = true
+		}
+	}
+	for index, option := range append([]ProviderMedia{media}, media.Variants...) {
 		if !IsProviderHTTPMediaURL(option.URL) {
 			continue
 		}
@@ -46,6 +54,9 @@ func nativePlaybackChoices(media ProviderMedia, quality int) nativePlaybackChoic
 		choice.media = append(choice.media, option)
 		if option.Quality > 0 {
 			qualities[option.Quality] = true
+			if index > 0 {
+				variantQualities[option.Quality] = true
+			}
 		}
 	}
 	sort.SliceStable(choice.media, func(i, j int) bool { return choice.media[i].Quality > choice.media[j].Quality })
@@ -53,7 +64,9 @@ func nativePlaybackChoices(media ProviderMedia, quality int) nativePlaybackChoic
 		choice.qualities = append(choice.qualities, value)
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(choice.qualities)))
-	if quality > 0 && qualities[quality] {
+	// 只有站源真的给出了不同地址的 variants 才走「过滤线路」切换清晰度；
+	// 声明式 Qualities 由播放器轨选择处理，不能把 choice.media 过滤空。
+	if quality > 0 && variantQualities[quality] {
 		filtered := make([]ProviderMedia, 0, len(choice.media))
 		for _, option := range choice.media {
 			if option.Quality == quality {

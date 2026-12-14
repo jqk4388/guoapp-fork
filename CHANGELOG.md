@@ -2,6 +2,13 @@
 
 每个版本一节，标题为 `pubspec.yaml` 中的完整版本号。发布工作流会把对应一节写入 GitHub Release 说明。
 
+## 2.0.13+128
+
+- 字幕真正显示在画面上：新增全平台 `SubtitleOverlay`，外挂 WebVTT / SRT 由 Dart 解析并按播放位置二分查找当前字幕行；Android ExoPlayer 的 `onCues` 文本作为内嵌轨兜底。切换字幕立即重新加载对应语言，不再只有设置列表没有画面效果。
+- 手机、平板、桌面与电视播放器都补上字幕按钮：桌面/平板悬浮层与横屏页为字幕弹层，竖屏页与横屏紧凑模式为字幕选择面板，电视模式新增独立焦点节点与字幕菜单。
+- 清晰度不再只有「自动」：站源可从主清单声明 `qualities`，Android ExoPlayer 额外上报 `videoQualities`；选择档位时用 `TrackSelectionOverride` 无缝切换视频轨，不重新 open 地址、不中断 DRM license 会话与播放进度；独立地址的 `variants` 仍由 core 按档位过滤线路。
+- 配套 GagaOOLala 模块 0.1.4：复用 HLS 主清单一次解析出 11 条字幕轨与 5 档分辨率（1080/720/480/360/240）；有 DRM 时不把 FairPlay SAMPLE-AES 的 HLS 子清单作为播放线路，避免 Android Widevine 无法解码的兜底。
+
 ## 2.0.12+127
 
 - 新增 license-based DRM 播放支持（目前仅 Android）：站源模块可下发 `drm`（Widevine / PlayReady）与 `subtitles`，回环代理转发 license 挑战并放行 `skd://` 密钥标签，Android Media3 用 `DrmConfiguration` 完成授权；字幕轨由全平台 `SubtitleController` 统一发现与切换。

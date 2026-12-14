@@ -12,6 +12,8 @@ import '../../local_store.dart';
 import '../../models.dart';
 import '../../playback_preferences.dart';
 import '../../playback_session.dart';
+import '../../subtitle_controller.dart';
+import '../../subtitle_overlay.dart';
 import '../app_scope.dart';
 import '../detail/season_strip.dart';
 import '../downloads/download_actions.dart';
@@ -36,7 +38,7 @@ import 'swipe_controls.dart';
 import 'window_fullscreen.dart';
 import 'player_input.dart';
 
-enum _Panel { episodes, settings, speed, quality, fit }
+enum _Panel { episodes, settings, speed, quality, fit, subtitle }
 
 class LandscapePlayerPage extends StatefulWidget {
   const LandscapePlayerPage({
@@ -66,6 +68,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     _Panel.speed: LayerLink(),
     _Panel.quality: LayerLink(),
     _Panel.fit: LayerLink(),
+    _Panel.subtitle: LayerLink(),
   };
   Player? _bound;
   Timer? _hideTimer;
@@ -504,6 +507,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
           fit: session.videoFit,
           style: session.danmakuStyle,
         ),
+        SubtitleOverlay(controller: session.subtitleOverlay),
         SwipeControls(
           session: session,
           enabled: full && !locked,
@@ -718,6 +722,12 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                   tr('小窗'),
                   onMiniWindow,
                 ),
+              if (_session.subtitlesAvailable)
+                _icon(
+                  Icons.subtitles_outlined,
+                  tr('字幕'),
+                  () => unawaited(showSubtitleSheet(context, _session)),
+                ),
               _icon(Icons.settings_rounded, tr('播放设置'), _openSettings),
             ],
           ),
@@ -917,6 +927,21 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                 () => _openPanel(_Panel.episodes),
                 iconSize: 28,
               ),
+              if (session.subtitlesAvailable)
+                CompositedTransformTarget(
+                  link: _links[_Panel.subtitle]!,
+                  child: _icon(
+                    session.subtitles.selectedId == 'off'
+                        ? Icons.subtitles_off_outlined
+                        : Icons.subtitles_outlined,
+                    tr('字幕 · {0}', [session.subtitleLabel]),
+                    () => _openPanel(_Panel.subtitle),
+                    color: session.subtitles.selectedId == 'off'
+                        ? null
+                        : Theme.of(context).colorScheme.primary,
+                    iconSize: 28,
+                  ),
+                ),
               CompositedTransformTarget(
                 link: _links[_Panel.quality]!,
                 child: _textButton(
@@ -1311,6 +1336,15 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
             selected: session.videoFit,
             label: (value) => value.label,
             onSelected: (value) => _change(() => session.setVideoFit(value)),
+          ),
+          _Panel.subtitle => _options<SubtitleChoice>(
+            values: session.subtitles.options,
+            selected: session.subtitles.options.firstWhere(
+              (choice) => choice.id == session.subtitles.selectedId,
+              orElse: SubtitleChoice.off,
+            ),
+            label: (value) => value.label,
+            onSelected: (value) => _change(() => session.selectSubtitle(value)),
           ),
           _ => _options<int>(
             values: [...session.qualities, 0],

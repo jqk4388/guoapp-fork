@@ -151,6 +151,10 @@ Flutter 界面 + Go 原生核心。站源请求、解析、签名、缓存、下
       forced: false,
       headers: {}
     }
+  ],
+  qualities: [1080, 720, 480],       // 主清单里的视频轨高度，降序；不换播放地址
+  variants: [                        // 可选：不同地址的独立档位线路
+    { url: "https://cdn.example/720.m3u8?token=...", quality: 720, referer: "https://www.example.com/" }
   ]
 }
 ```
@@ -160,9 +164,10 @@ Flutter 界面 + Go 原生核心。站源请求、解析、签名、缓存、下
 - `drm` 与 `hlsKey` / `cencKey` / `pesKey` **互斥**，同时出现会被 `validate()` 拒绝。
 - `licenseUrl` 必须是完整 HTTP(S) 地址。应用会把它换成本机回环代理地址（`drm-license.bin`），播放器的许可证挑战 POST 到 `127.0.0.1`，由代理注入 `licenseHeaders` 后转发；诊断日志只记录 URL path，不记录 query 里的 token。
 - `contentKeys` 有值时应用额外产出 `decryptedUrl`（`?decrypt=1`），供下载 / 投屏导出明文；没有值时只能播放（Widevine L1 密钥不出 TEE）。
-- 字幕 URL 会被换成回环代理地址。若上游是 HLS WebVTT 播放列表（`.m3u8`），代理会展开分片并合并成单个明文 WebVTT 再交给播放器（Android Media3 `SubtitleConfiguration` / mpv `sub-add`）。
+- 字幕 URL 会被换成回环代理地址。若上游是 HLS WebVTT 播放列表（`.m3u8`），代理会展开分片并合并成单个明文 WebVTT 再交给播放器（Android Media3 `SubtitleConfiguration` / mpv `sub-add`）。**轨选择只决定取哪条字幕，画面渲染由 Dart `SubtitleOverlay` 负责**：外挂 VTT/SRT 由 Dart 解析后按播放位置显示，Android 原生 `onCues` 文本作为内嵌轨兜底。
 - HLS 清单内嵌字幕无需模块提供：`#EXT-X-MEDIA:TYPE=SUBTITLES` 由回环代理改写并保留，播放器通过 `tracks` 事件上报。
-- DRM 播放目前只在 Android 实现（Media3 Widevine / PlayReady）；iOS / FairPlay 与桌面 DRM 待定，但字幕控制器与选择 UI 是全平台的。
+- `qualities` 只声明档位、不改地址：Android ExoPlayer 还会从 `onTracksChanged` 上报 `videoQualities`，选择时用 `TrackSelectionOverride` 无缝切换，不重新 open、不中断 DRM 会话。`variants` 是带不同地址的独立线路，core 按 `quality` 过滤；DRM 场景不要给 FairPlay SAMPLE-AES 的 HLS 子清单。
+- DRM 播放目前只在 Android 实现（Media3 Widevine / PlayReady）；iOS / FairPlay 与桌面 DRM 待定，但字幕控制器、字幕按钮与画面叠层是全平台的。
 
 ## 发布
 

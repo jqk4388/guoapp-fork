@@ -11,6 +11,8 @@ import '../../media_controls.dart';
 import '../../playback_preferences.dart';
 import '../../playback_session.dart';
 import '../../source_account.dart';
+import '../../subtitle_controller.dart';
+import '../../subtitle_overlay.dart';
 import '../app_scope.dart';
 import '../settings/source_account_view.dart';
 import '../theme/motion.dart';
@@ -33,7 +35,7 @@ String formatClock(Duration value) {
   return seconds >= 3600 ? '${seconds ~/ 3600}:$clock' : clock;
 }
 
-enum _Popup { quality, speed, fit, sleep, volume }
+enum _Popup { quality, speed, fit, sleep, volume, subtitle }
 
 class PlayerSurface extends StatefulWidget {
   const PlayerSurface({
@@ -453,6 +455,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               fit: _session.videoFit,
               style: _session.danmakuStyle,
             ),
+            SubtitleOverlay(controller: _session.subtitleOverlay),
             if (widget.touch)
               Listener(
                 behavior: HitTestBehavior.translucent,
@@ -848,6 +851,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     final showQuality = fits(_textSlot(_session.qualityLabel));
     final showWide = !widget.touch && !widget.fullscreen && fits(_iconSlot);
     final showDanmaku = _session.danmakuSupported && fits(_iconSlot + 4);
+    final showSubtitle = _session.subtitlesAvailable && fits(_iconSlot);
     final showVolume = !widget.touch && fits(_iconSlot);
     final showFit = !_session.audio && fits(_iconSlot);
     final showMiniWindow = widget.onMiniWindow != null && fits(_iconSlot);
@@ -895,6 +899,20 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               _session.qualityLabel,
               tr('清晰度'),
               ready && !_session.local ? () => _open(_Popup.quality) : null,
+            ),
+          ),
+        if (showSubtitle)
+          _popupTarget(
+            _Popup.subtitle,
+            _icon(
+              _session.subtitles.selectedId == 'off'
+                  ? Icons.subtitles_off_outlined
+                  : Icons.subtitles_outlined,
+              tr('字幕 · {0}', [_session.subtitleLabel]),
+              () => _open(_Popup.subtitle),
+              color: _session.subtitles.selectedId == 'off'
+                  ? null
+                  : colors.primary,
             ),
           ),
         if (showSpeed)
@@ -1074,6 +1092,15 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
         ),
         label: (value) => value.label,
         onSelected: (value) => _change(() async => value.apply(_session)),
+      ),
+      _Popup.subtitle => _options<SubtitleChoice>(
+        values: _session.subtitles.options,
+        selected: _session.subtitles.options.firstWhere(
+          (choice) => choice.id == _session.subtitles.selectedId,
+          orElse: SubtitleChoice.off,
+        ),
+        label: (value) => value.label,
+        onSelected: (value) => _change(() => _session.selectSubtitle(value)),
       ),
     };
     return Material(

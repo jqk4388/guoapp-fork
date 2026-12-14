@@ -7,6 +7,8 @@ import 'package:media_kit/media_kit.dart';
 import '../../app_language.dart';
 import '../../playback_preferences.dart';
 import '../../playback_session.dart';
+import '../../subtitle_controller.dart';
+import '../../subtitle_overlay.dart';
 import '../app_scope.dart';
 import '../theme/app_theme.dart';
 import '../theme/motion.dart';
@@ -18,7 +20,7 @@ import 'player_status.dart';
 import 'player_surface.dart';
 import 'player_video.dart';
 
-enum _Menu { speed, quality, fit }
+enum _Menu { speed, quality, fit, subtitle }
 
 final _arrows = {
   LogicalKeyboardKey.arrowUp,
@@ -53,6 +55,7 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
   final _speed = FocusNode();
   final _quality = FocusNode();
   final _fit = FocusNode();
+  final _subtitle = FocusNode();
   final _retry = FocusNode();
   final _options = <FocusNode>[];
   final _links = {for (final menu in _Menu.values) menu: LayerLink()};
@@ -101,6 +104,7 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
       _speed,
       _quality,
       _fit,
+      _subtitle,
       _retry,
       ..._options,
     ]) {
@@ -293,6 +297,7 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
     _speed,
     _quality,
     if (!_session.audio) _fit,
+    if (_session.subtitlesAvailable) _subtitle,
   ];
 
   bool _enabled(FocusNode node) =>
@@ -302,6 +307,7 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
       node == _quality && _session.ready && !_session.local ||
       node == _play ||
       node == _fit ||
+      node == _subtitle ||
       node == _danmaku;
 
   void _moveInRow(FocusNode from, int direction) {
@@ -319,18 +325,24 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
     _Menu.speed => playbackSpeeds.reversed.toList(),
     _Menu.quality => [..._session.qualities, 0],
     _Menu.fit => VideoFit.values,
+    _Menu.subtitle => _session.subtitles.options,
   };
 
   Object _selected(_Menu menu) => switch (menu) {
     _Menu.speed => _session.speed,
     _Menu.quality => _session.quality,
     _Menu.fit => _session.videoFit,
+    _Menu.subtitle => _session.subtitles.options.firstWhere(
+      (choice) => choice.id == _session.subtitles.selectedId,
+      orElse: SubtitleChoice.off,
+    ),
   };
 
   FocusNode _button(_Menu menu) => switch (menu) {
     _Menu.speed => _speed,
     _Menu.quality => _quality,
     _Menu.fit => _fit,
+    _Menu.subtitle => _subtitle,
   };
 
   void _openMenu(_Menu menu) {
@@ -364,6 +376,7 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
           _Menu.speed => _session.setSpeed(value as double),
           _Menu.quality => _session.setQuality(value as int),
           _Menu.fit => _session.setVideoFit(value as VideoFit),
+          _Menu.subtitle => _session.selectSubtitle(value as SubtitleChoice),
         },
       ),
     );
@@ -498,6 +511,11 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
                       video: _session.videoSize,
                       fit: _session.videoFit,
                       style: _session.danmakuStyle,
+                    ),
+                    SubtitleOverlay(
+                      controller: _session.subtitleOverlay,
+                      bottom: 110,
+                      television: true,
                     ),
                     Positioned.fill(
                       child: GestureDetector(
@@ -663,6 +681,19 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
                     tr('比例 {0}', [_session.videoFit.label]),
                     tr('画面比例'),
                     () => _openMenu(_Menu.fit),
+                  ),
+                ),
+              if (_session.subtitlesAvailable)
+                CompositedTransformTarget(
+                  link: _links[_Menu.subtitle]!,
+                  child: _pill(
+                    _subtitle,
+                    _session.subtitleLabel,
+                    tr('字幕'),
+                    () => _openMenu(_Menu.subtitle),
+                    color: _session.subtitles.selectedId == 'off'
+                        ? null
+                        : colors.primary,
                   ),
                 ),
             ],
@@ -1048,6 +1079,7 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
       _Menu.speed => '${value}x',
       _Menu.quality => value == 0 ? tr('自动') : '${value}P',
       _Menu.fit => (value as VideoFit).label,
+      _Menu.subtitle => (value as SubtitleChoice).label,
     };
     return Container(
       padding: const EdgeInsets.all(8),

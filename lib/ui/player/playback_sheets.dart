@@ -7,6 +7,7 @@ import '../../app_language.dart';
 import '../../media_controls.dart';
 import '../../playback_preferences.dart';
 import '../../playback_session.dart';
+import '../../subtitle_controller.dart';
 import '../app_scope.dart';
 import '../theme/app_theme.dart';
 import 'cast_page.dart';
@@ -362,6 +363,83 @@ String sleepTimerLabel(PlaybackSession session) {
       '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
   return tr('定时停止 · {0} 暂停', [time]);
 }
+
+/// 独立的字幕选择面板，供手机 / 平板 / 电视的字幕按钮共用。
+/// 与 PlaybackSettingsList 里的字幕项是同一份 SubtitleController 状态，
+/// 选择后由 PlaybackSession 同步刷新画面叠层。
+class SubtitleSheet extends StatelessWidget {
+  const SubtitleSheet({super.key, required this.session});
+  final PlaybackSession session;
+
+  Future<void> _pick(BuildContext context, SubtitleChoice choice) async {
+    try {
+      await session.selectSubtitle(choice);
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(tr('字幕切换失败，请重试'))));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      SheetHeader(
+        children: [
+          Expanded(child: Text(tr('字幕'), style: sheetTitle)),
+          IconButton(
+            onPressed: () => Navigator.pop(context),
+            icon: const Icon(Icons.close_rounded),
+            tooltip: tr('关闭'),
+          ),
+        ],
+      ),
+      Flexible(
+        child: ListenableBuilder(
+          listenable: session.subtitles,
+          builder: (context, _) {
+            final colors = Theme.of(context).colorScheme;
+            return ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+              children: [
+                if (!session.subtitles.hasTracks)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 24),
+                    child: Text(
+                      tr('当前片源没有可用字幕'),
+                      style: TextStyle(color: colors.onSurfaceVariant),
+                    ),
+                  ),
+                for (final choice in session.subtitles.options)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(choice.label),
+                    trailing: choice.id == session.subtitles.selectedId
+                        ? Icon(Icons.check_rounded, color: colors.primary)
+                        : null,
+                    onTap: () => unawaited(_pick(context, choice)),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    ],
+  );
+}
+
+Future<void> showSubtitleSheet(
+  BuildContext context,
+  PlaybackSession session,
+) => showPlayerSheet(
+  context,
+  (_) => SubtitleSheet(session: session),
+  fitContent: true,
+);
 
 class _Choice extends StatelessWidget {
   const _Choice({

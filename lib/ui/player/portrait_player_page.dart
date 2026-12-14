@@ -11,6 +11,7 @@ import '../../local_store.dart';
 import '../../models.dart';
 import '../../playback_preferences.dart';
 import '../../playback_session.dart';
+import '../../subtitle_overlay.dart';
 import '../app_scope.dart';
 import '../downloads/download_actions.dart';
 import '../theme/app_theme.dart';
@@ -608,6 +609,11 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
                   ? math.max(_bars.top, MediaQuery.paddingOf(context).top) + 56
                   : null,
             ),
+            SubtitleOverlay(
+              key: const ValueKey('subtitles'),
+              controller: session.subtitleOverlay,
+              bottom: 120,
+            ),
             SwipeControls(
               key: const ValueKey('gestures'),
               session: session,
@@ -949,6 +955,14 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
           color: Colors.white,
           activeColor: Theme.of(context).colorScheme.primaryFixedDim,
         ),
+        if (session.subtitlesAvailable)
+          IconButton(
+            onPressed: () => unawaited(showSubtitleSheet(context, session)),
+            icon: const Icon(Icons.subtitles_outlined),
+            color: Colors.white,
+            tooltip: tr('字幕'),
+            style: IconButton.styleFrom(fixedSize: const Size.square(48)),
+          ),
         if (!desktopPlatform) PlayerLockButton(locked: false, onPressed: _lock),
       ],
     );

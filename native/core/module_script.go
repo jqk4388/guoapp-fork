@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -173,6 +174,7 @@ type jsMedia struct {
 	DRM         *jsDRM         `json:"drm"`
 	Subtitles   []jsSubtitle   `json:"subtitles"`
 	Quality     int            `json:"quality"`
+	Qualities   []int          `json:"qualities"`
 	DurationMS  int64          `json:"durationMs"`
 	Variants    []jsMedia      `json:"variants"`
 }
@@ -252,8 +254,23 @@ func moduleSubtitles(list []MediaSubtitle) []jsSubtitle {
 	return out
 }
 
+func normalizeQualities(values []int) []int {
+	seen := map[int]bool{}
+	out := make([]int, 0, len(values))
+	for _, value := range values {
+		if value <= 0 || value > 4320 || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(out)))
+	return out
+}
+
 func (media jsMedia) providerMedia() ProviderMedia {
 	converted := ProviderMedia{URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
+		Qualities: normalizeQualities(media.Qualities),
 		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, Duration: time.Duration(media.DurationMS) * time.Millisecond}
 	if drm, err := media.DRM.providerDRM(); err == nil {
 		converted.DRM = drm
@@ -276,6 +293,7 @@ func (media jsMedia) providerMedia() ProviderMedia {
 
 func moduleMedia(media ProviderMedia) jsMedia {
 	converted := jsMedia{URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
+		Qualities: normalizeQualities(media.Qualities),
 		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, DurationMS: media.Duration.Milliseconds(),
 		DRM: moduleDRM(media.DRM), Subtitles: moduleSubtitles(media.Subtitles)}
 	if credentials := media.Credentials; credentials != nil {

@@ -70,6 +70,16 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   );
   final _transitionController =
       StreamController<({String tag, bool auto})>.broadcast();
+  final _cueController = StreamController<String>.broadcast();
+  final _qualityController = StreamController<List<int>>.broadcast();
+
+  /// ExoPlayer 的 onCues 文本输出，供 Dart 字幕叠层渲染内嵌/外挂文本轨。
+  Stream<String> get cueStream => _cueController.stream;
+
+  /// 主清单里的视频轨分辨率高度（降序），由 onTracksChanged 上报。
+  Stream<List<int>> get qualityStream => _qualityController.stream;
+  List<int> get qualities => _qualities;
+  List<int> _qualities = const [];
 
   int? _id;
   final _textTracks = <_TextTrack>[];
@@ -181,6 +191,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   void _onEvent(Map<Object?, Object?> event) {
     if (_disposed) return;
     switch (event['type']) {
+      case 'cues':
+        _cueController.add(event['text']?.toString() ?? '');
       case 'state':
         final playing = event['playing'] == true;
         final completed = event['completed'] == true;
@@ -297,6 +309,13 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
             }),
           );
         final pending = _pendingSubtitleUri;
+        _qualities = (event['videoQualities'] as List? ?? [])
+            .map((value) => (value as num?)?.toInt() ?? 0)
+            .where((value) => value > 0)
+            .toSet()
+            .toList()
+          ..sort((a, b) => b.compareTo(a));
+        _qualityController.add(_qualities);
         if (pending != null) {
           _pendingSubtitleUri = null;
           for (final candidate in _textTracks) {
@@ -524,6 +543,16 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
   @override
   Future<void> setAudioTrack(AudioTrack track) async {}
 
+  /// 无缝切换视频分辨率；0 表示恢复自动（清除轨道 override）。
+  Future<void> setVideoQuality(int height) async {
+    final id = await _requireId();
+    if (id == null) return;
+    await _channel.invokeMethod<void>('setVideoQuality', {
+      'id': id,
+      'height': height,
+    });
+  }
+
   Future<void> _applyTextTrackIndex(int index) async {
     final id = await _requireId();
     if (id == null) return;
@@ -581,6 +610,8 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
     textureId.value = null;
     videoCrop.value = const Rect.fromLTRB(0, 0, 1, 1);
     await _transitionController.close();
+    await _cueController.close();
+    await _qualityController.close();
     await super.dispose();
   }
 }

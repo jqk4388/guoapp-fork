@@ -425,6 +425,21 @@ if (Platform.isAndroid && planDrmScheme.isNotEmpty) {
 5. **P3 已落地（解码后投屏，含音视频）**：L1 无明文密钥时 `castPlay` 返回「请在 Android 端开启『解码后投屏』」；Android 端 `DecodedCastExporter` 用 `MediaCodec.createInputSurface()` 接 ExoPlayer 解码输出，H.264 重编码后由 `MediaMuxer` 写入缓存目录明文 MP4。音频走 `AudioPlaybackCaptureConfiguration`（`USAGE_MEDIA`）+ `AudioRecord` 采 PCM，经 AAC `MediaCodec` 编码后写入同一 `MediaMuxer` 音轨；授权由 `requestAudioCapture` 弹 `MediaProjectionManager.createScreenCaptureIntent()`，token 存于 `DecodedCastProjection`，`RECORD_AUDIO` 权限与 SDK 29+ 为前提，未授权时降级纯视频。两个 drain 线程共用 `muxerLock`，`addTrack` 计数到 `expectedTracks` 后才 `muxer.start()`，音视频 PTS 都基于 monotonic clock。Dart 侧 `DecodedCastExport` 负责授权、启动/结束录制并通过 `castRegisterDecodedExport` 注册到回环服务；`nativeServeLocalPlain` 用 `http.ServeContent` 支持 Range，`castPlay(command=play, token=...)` 直接把该明文流交给 DLNA 接收端。注册接口限定应用数据/缓存目录内的普通文件。
 6. **密钥来源**：当前只有模块 `drm.contentKeys` 一条路径；Android `MediaDrm` L3 回传 / clearkey license 属于后续阶段。L1 拿不到密钥时只影响「解密后」链路，播放不受影响。
 
+### 5.5 分辨率切换（v2.0.13）
+
+GagaOOLala 的 HLS 主清单有 5 条 `#EXT-X-STREAM-INF`（1080/720/480/360/240），DASH MPD 有 5 个一一对应的 video `Representation`。但 DRM 场景下模块必须走 DASH CENC（HLS 是 FairPlay `SAMPLE-AES`，Android Widevine 解不了），因此**不能**把 HLS 子清单当作独立播放线路来切清晰度。
+
+数据契约：
+
+- `jsMedia.qualities` / `ProviderMedia.Qualities` / `nativePlan.qualities`：模块从主清单声明的档位（高度，降序去重，`normalizeQualities()` 限 1..4320）。`nativePlaybackChoices()` 把它们并入 `choice.qualities` 供 UI 展示，但**不**作为独立 route；只有真的带不同地址的 `variants` 才会进 `variantQualities` 并按 `quality` 过滤 `choice.media`（否则会把 `choice.media` 过滤空）。
+- `AndroidExoPlayer.qualityStream`：Kotlin `onTracksChanged` 收集 `Tracks.Group` 里非 `image/` 视频轨的 `format.height` / `format.bitrate`，以 `videoQualities` 事件上报降序去重高度，`PlaybackSession` 合并进 `qualities` getter。
+
+切换路径：
+
+- Android 且档位来自播放器上报时，`PlaybackSession.setQuality()` 调 `AndroidExoPlayer.setVideoQuality(height)` → `ExoPlayerBridge.selectVideoQuality()` 用 `TrackSelectionOverride(group, trackIndex)` 锁定对应高度的视频轨；`height = 0` 时 `clearOverridesOfType(C.TRACK_TYPE_VIDEO)` 恢复自动。**不重新 open 地址**，DRM license 会话与播放进度都不中断。
+- 站源给出不同地址的 `variants` 时，仍走原来的 `setQuality` → 保存偏好 → `play(index, position:)`，由 core 按 `quality` 过滤线路。
+- 模块 0.1.4 在解析字幕时复用同一次主清单请求，额外产出 `qualities` 与（仅无 DRM 时）`variants`；URL 继承主清单 `hdnts` 签名。
+
 ---
 
 ## 6. 字幕流方案
@@ -433,9 +448,8 @@ if (Platform.isAndroid && planDrmScheme.isNotEmpty) {
 
 | 来源 | 发现方式 | 渲染方 |
 | --- | --- | --- |
-| HLS 内嵌字幕 | `#EXT-X-MEDIA:TYPE=SUBTITLES`；回环代理后由播放器上报 `tracks` 事件 | 播放器原生文本渲染 |
-| DASH 内嵌字幕 | MPD `AdaptationSet` text 轨；Media3 上报 | 播放器原生文本渲染 |
-| 模块外挂字幕 | `jsMedia.subtitles[]` → `nativePlan.subtitles` → `PlaybackPlan.subtitles` | Android: `SubtitleConfiguration`；iOS / 桌面: Dart 字幕渲染器 |
+| HLS / DASH 内嵌字幕 | `#EXT-X-MEDIA:TYPE=SUBTITLES` / MPD text `AdaptationSet`；回环代理后由播放器上报 `tracks` 事件 | 播放器文本轨 + Android `onCues` → Dart `SubtitleOverlay` |
+| 模块外挂字幕 | `jsMedia.subtitles[]` → `nativePlan.subtitles` → `PlaybackPlan.subtitles` | Android: `SubtitleConfiguration` + Dart 自取 VTT/SRT；iOS / 桌面: mpv `sub-add` + Dart 自取 VTT/SRT，统一由 `SubtitleOverlay` 显示 |
 
 ### 6.2 Dart 字幕控制器
 
@@ -458,12 +472,19 @@ class SubtitleController extends ChangeNotifier {
 
 `lib/ui/player/playback_sheets.dart` 的 `PlaybackSettingsList` 增加「字幕」行，展示 `SubtitleController.options`，与画质 / 线路 / 弹幕同层级；`landscape_player_page.dart` / `portrait_player_page.dart` 复用同一 sheet。外挂字幕 overlay 挂到 `player_surface.dart` 的画面层（在弹幕之下、画面之上）。
 
-**本轮实际实现与上面设计稿的差异**：`SubtitleController` 采用「统一走 `player.setSubtitleTrack`」而非 Dart 自绘 overlay：
+**本轮实际实现与上面设计稿的差异**：`SubtitleController` 采用「统一走 `player.setSubtitleTrack`」选择轨道，但**轨道选择不等于画面渲染**：
 
 - 内嵌轨：来自 `player.state.tracks.subtitle`（ExoPlayer `onTracksChanged` 上报 `textTracks`，mpv 自身上报），排除 `auto` / `no` 伪轨。
 - 外挂轨：`PlaybackPlan.subtitles` 的 URL 已由 Go 回环代理换成 `127.0.0.1`，选择时用 `SubtitleTrack.uri(url, title:, language:)`，mpv 直接 `sub-add`，ExoPlayer 侧按「label == URI」反查文本轨索引（`setSubtitle` 命令）；轨列表晚到时由 `AndroidExoPlayer._pendingSubtitleUri` 在 `tracks` 事件里补应用。
-- 因此**不需要** Dart 层 VTT/SRT 解析和 overlay，字幕由播放器原生渲染，全平台一致。
 - GagaOOLala 的字幕轨是 HLS WebVTT 播放列表（`.m3u8`），不是单个 `.vtt`：Go 的 `nativeServeSubtitlePlaylist` 会把分片下载合并成一个明文 WebVTT 再交给播放器。
+
+**v2.0.13 修正（画面字幕）**：视频画在原生 Surface / Texture 上，Flutter 控件树叠在它上面；ExoPlayer 的文本轨不会自动渲染到该 Surface，mpv 的字幕也不进入 Flutter 层。结果就是「只有设置列表、切换没有任何反应」。修正如下：
+
+- 新增 `lib/subtitle_overlay.dart`：`SubtitleCue` / `parseSubtitleCues()`（WebVTT 与 SRT 通用，处理时间轴、序号、HTML 标签与实体）、`fetchSubtitleBody()`（带回环字幕 headers 取文本）、`SubtitleOverlayController`（按 `player.stream.position` 二分查找当前 cue，输出 `display`）。
+- `PlaybackSession` 持有 `subtitleOverlay`，`_applySubtitleOverlay()` 在 `setPlan` / `selectSubtitle` 时立即加载当前外挂轨；`stream.position` 驱动 `updatePosition()`。
+- `ExoPlayerBridge.kt` 实现 `onCues(CueGroup)`，把 `cue.text` 以 `cues` 事件发到 `AndroidExoPlayer.cueStream`，`PlaybackSession` 写入 `subtitleOverlay.setNativeText()` 作为内嵌轨兜底文本。外挂文本优先于原生 cues，避免重复显示。
+- `SubtitleOverlay` Widget 挂在四个视频 Stack（`player_surface.dart`、`landscape_player_page.dart`、`portrait_player_page.dart`、`television_player_page.dart`）的弹幕之上、控制栏之下，半透明黑底 + 白色描边文字，电视模式字号放大。
+- 字幕按钮补齐：`PlaybackSettingsList` 保留字幕项；新增共用 `SubtitleSheet` / `showSubtitleSheet()`；桌面/平板 `_Popup.subtitle`、横屏 `_Panel.subtitle`、竖屏 header 图标、电视 `_Menu.subtitle`（含焦点节点 `_subtitle` 与 `_row` / `_enabled` 接入）。
 
 ### 6.4 下载与投屏（改为「解密后」）
 
@@ -511,14 +532,16 @@ class SubtitleController extends ChangeNotifier {
 - **Go core**：`provider_media.go`、`module_script.go`、`provider_host.go`、`app_runtime.go`、`app_playback_routes.go`、`app_stream.go`、`app_stream_cenc.go`、`app_cast.go`、`app_downloads.go`、`app_download_transfer.go`、`app_download_hls.go`
 - **Dart**：`models.dart`、`android_exo_player.dart`、`ios_mpv_queue_player.dart`、`playback_session.dart`、`core_bridge.dart`、`download_export.dart`、`ui/player/cast_page.dart`、`ui/player/playback_handle.dart`、`ui/player/playback_sheets.dart`
 - **Kotlin**：`android/app/src/main/kotlin/com/guoapp/ExoPlayerBridge.kt`
-- **模块**：`guoapp-modules/gagaoolala/main.js`（v0.1.3）
+- **字幕画面渲染（v2.0.13 新增）**：`lib/subtitle_overlay.dart`；`lib/playback_session.dart`（overlay 控制器、position 驱动、cueStream 绑定、字幕按钮状态）；`lib/ui/player/playback_sheets.dart`（`SubtitleSheet` / `showSubtitleSheet`）；`lib/ui/player/player_surface.dart`、`landscape_player_page.dart`、`portrait_player_page.dart`、`television_player_page.dart`（overlay + 字幕按钮/弹层/菜单）；`lib/android_exo_player.dart`（`cueStream`、`qualityStream`、`setVideoQuality`）；`android/.../ExoPlayerBridge.kt`（`onCues`、`videoQualities` 上报、`selectVideoQuality`）。
+- **分辨率（v2.0.13 新增）**：`native/core/provider_media.go`、`native/core/module_script.go`、`native/core/app_playback_routes.go`（`Qualities` 契约）；`guoapp-modules/gagaoolala/main.js`（v0.1.4）。
+- **模块**：`guoapp-modules/gagaoolala/main.js`（v0.1.3 → v0.1.4）
 - **文档**：`docs/license-drm-subtitles.md`、`DEVELOPMENT.md`
 
 设计稿中提到但**本轮未改动**的文件及原因：
 
 - `app_stream_diagnostics.go`：现有 `nativeStreamTarget` 只取 URL path、不取 query，`ExpressPlayToken` 天然不落诊断日志，无需新增掩码。
 - `provider_web.go`：`prepareWebProviderMedia` / `finishProviderMedia` 直接返回 `media`，已保留全部 `ProviderMedia` 字段。
-- `player_surface.dart`：字幕由播放器原生渲染，不需要 JSON 掩码或 Dart overlay。`core_bridge.dart` 的改动只涉及 P3 投屏 token 与解码导出注册命令，与字幕渲染无关。
+- `player_surface.dart`：P0~P3 阶段字幕由播放器原生渲染，未改；v2.0.13 已补上 `SubtitleOverlay` 与 `_Popup.subtitle`（见 §6.3）。`core_bridge.dart` 的改动只涉及 P3 投屏 token 与解码导出注册命令，与字幕渲染无关。
 - `ios_av_player.dart` / `AVPlayerBridge.swift` / `native/module_example/jsexample`：iOS FairPlay 与示例模块按范围待定。
 
 ---
