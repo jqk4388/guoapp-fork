@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
 import 'models.dart';
+import 'subtitle_style.dart';
 
 /// 一条字幕（时间单位为秒）。
 class SubtitleCue {
@@ -122,11 +124,19 @@ class SubtitleOverlayController extends ChangeNotifier {
   double _position = 0;
   int _generation = 0;
   bool _loading = false;
+  SubtitleStyle _style = const SubtitleStyle();
 
   String get text => _text;
   String get nativeText => _nativeText;
   String get display => _text.isNotEmpty ? _text : _nativeText;
   bool get loading => _loading;
+  SubtitleStyle get style => _style;
+
+  set style(SubtitleStyle value) {
+    if (value == _style) return;
+    _style = value;
+    notifyListeners();
+  }
 
   Future<void> load(PlaybackSubtitle? subtitle) async {
     final generation = ++_generation;
@@ -185,6 +195,68 @@ class SubtitleOverlayController extends ChangeNotifier {
   }
 }
 
+double subtitleBaseSize(BuildContext context, {required bool television}) {
+  final shortest = MediaQuery.sizeOf(context).shortestSide;
+  return television
+      ? (shortest * 0.026).clamp(22.0, 34.0)
+      : (shortest * 0.034).clamp(14.0, 24.0);
+}
+
+/// 按字幕样式绘制一段文字：描边铺底、填充在上，播放叠层与设置预览共用。
+Widget subtitleText(
+  String text, {
+  required SubtitleStyle style,
+  required double baseSize,
+  double maxWidth = double.infinity,
+  EdgeInsetsGeometry padding = EdgeInsets.zero,
+}) {
+  final textStyle = TextStyle(
+    color: Color(style.color),
+    fontSize: baseSize * style.scale,
+    fontFamily: style.font.family,
+    fontWeight: style.bold ? FontWeight.w600 : FontWeight.w400,
+    height: 1.35,
+    shadows: [
+      if (style.shadow > 0)
+        Shadow(
+          color: Colors.black.withValues(alpha: .9),
+          blurRadius: style.shadow * 1.5,
+          offset: Offset(0, style.shadow / 4),
+        ),
+    ],
+  );
+  final fill = Text(text, textAlign: TextAlign.center, style: textStyle);
+  final content = style.outline <= 0
+      ? fill
+      : Stack(
+          alignment: Alignment.center,
+          children: [
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: textStyle.copyWith(
+                foreground: Paint()
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = style.outline
+                  ..color = Colors.black,
+              ),
+            ),
+            fill,
+          ],
+        );
+  return Container(
+    constraints: BoxConstraints(maxWidth: maxWidth),
+    padding: padding,
+    decoration: style.background <= 0
+        ? null
+        : BoxDecoration(
+            color: Colors.black.withValues(alpha: style.background),
+            borderRadius: BorderRadius.circular(8),
+          ),
+    child: content,
+  );
+}
+
 /// 画面字幕叠层。
 ///
 /// 播放器把视频画在原生 Surface / Texture 上，mpv 的字幕轨和 ExoPlayer 的
@@ -201,55 +273,46 @@ class SubtitleOverlay extends StatelessWidget {
 
   final SubtitleOverlayController controller;
 
-  /// 距离底部的距离，避开各形态播放器的进度条与控制栏。
+  /// 距离底部的最小距离，避开各形态播放器的进度条与控制栏。
   final double bottom;
   final bool television;
 
   @override
-  Widget build(BuildContext context) => Positioned(
-    left: television ? 64 : 20,
-    right: television ? 64 : 20,
-    bottom: bottom,
-    child: IgnorePointer(
-      child: ListenableBuilder(
-        listenable: controller,
-        builder: (context, _) {
-          final text = controller.display;
-          if (text.isEmpty) return const SizedBox.shrink();
-          final shortest = MediaQuery.sizeOf(context).shortestSide;
-          final size = television
-              ? (shortest * 0.026).clamp(22.0, 34.0)
-              : (shortest * 0.034).clamp(14.0, 24.0);
-          return Center(
-            child: Container(
-              constraints: BoxConstraints(
-                maxWidth: television ? 1100 : 720,
-              ),
-              padding: EdgeInsets.symmetric(
-                horizontal: television ? 18 : 12,
-                vertical: television ? 10 : 7,
-              ),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: .62),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
+  Widget build(BuildContext context) {
+    final style = controller.style;
+    final size = MediaQuery.sizeOf(context);
+    final side = math.max(television ? 64.0 : 20.0, size.width * style.margin);
+    final alignment = switch (style.alignment) {
+      SubtitleAlignment.left => Alignment.centerLeft,
+      SubtitleAlignment.center => Alignment.center,
+      SubtitleAlignment.right => Alignment.centerRight,
+    };
+    return Positioned(
+      left: side,
+      right: side,
+      bottom: math.max(bottom, size.height * style.bottom),
+      child: IgnorePointer(
+        child: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) {
+            final text = controller.display;
+            if (text.isEmpty) return const SizedBox.shrink();
+            return Align(
+              alignment: alignment,
+              child: subtitleText(
                 text,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: size,
-                  fontWeight: FontWeight.w600,
-                  height: 1.35,
-                  shadows: const [
-                    Shadow(color: Colors.black, blurRadius: 3),
-                  ],
+                style: style,
+                baseSize: subtitleBaseSize(context, television: television),
+                maxWidth: television ? 1100 : 720,
+                padding: EdgeInsets.symmetric(
+                  horizontal: television ? 18 : 12,
+                  vertical: television ? 10 : 7,
                 ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

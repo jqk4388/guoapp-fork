@@ -155,6 +155,7 @@ class _SettingsPageState extends State<SettingsPage> {
       ].join(' · '),
       SettingsGroup.playback => tr('倍速、清晰度、解码与手势'),
       SettingsGroup.danmaku => tr('字号、颜色、显示区域与屏蔽词'),
+      SettingsGroup.subtitle => tr('字号、字体、颜色、阴影与位置'),
       SettingsGroup.bindings =>
         Platform.isWindows || Platform.isMacOS
             ? tr('老板键、播放器键位与鼠标控制')

@@ -27,14 +27,19 @@ Player _mpvPlayer() {
   );
 }
 
-Player _exoPlayer({required bool software, required bool lowMemory}) {
+Player _exoPlayer({
+  required bool software,
+  required bool lowMemory,
+  bool secure = false,
+}) {
   final configuration = const PlayerConfiguration();
   return Player(
     configuration: configuration,
     platformPlayer: AndroidExoPlayer(
       configuration: configuration,
-      software: software,
+      software: secure ? false : software,
       lowMemory: lowMemory,
+      secure: secure,
     ),
   );
 }
@@ -58,23 +63,30 @@ class PlaybackHandle {
         preferences.androidEngine == AndroidPlayerEngine.exoplayer;
     final Player main;
     final Player? standby;
-    final Player Function()? nativeUpgrade;
+    final Player Function(bool secure)? nativeUpgrade;
     if (useExoPlayer) {
       main = _exoPlayer(
         software: decoder == TelevisionDecoder.software,
         lowMemory: television,
       );
       standby = null;
-      nativeUpgrade = null;
+      // Widevine L1 需要在创建 SurfaceView 之前就确定 secure，遇到 DRM 片源
+      // 换成 secure 版 ExoPlayer 重新打开。
+      nativeUpgrade = (secure) => _exoPlayer(
+            software: decoder == TelevisionDecoder.software,
+            lowMemory: television,
+            secure: secure,
+          );
     } else {
       main = _mpv(decoder);
       standby = preopen && !Platform.isIOS ? _mpv(decoder) : null;
       // Android 上若用户选了 mpv，遇到 license-based DRM 片源时主动切到 ExoPlayer。
       // 电视端与 iOS 不参与本轮 DRM 支持。
       nativeUpgrade = Platform.isAndroid && !television
-          ? () => _exoPlayer(
+          ? (secure) => _exoPlayer(
                 software: decoder == TelevisionDecoder.software,
                 lowMemory: television,
+                secure: secure,
               )
           : null;
     }

@@ -87,6 +87,7 @@ class ExoPlayerBridge(
                 val software = call.argument<Boolean>("software") == true
                 val lowMemory = call.argument<Boolean>("lowMemory") == true || isLowMemoryDevice()
                 val useSurfaceView = !software && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                val secure = call.argument<Boolean>("secure") == true
                 val instance = ExoPlayerInstance(
                     id = id,
                     context = appContext,
@@ -95,6 +96,7 @@ class ExoPlayerBridge(
                     software = software,
                     lowMemory = lowMemory,
                     useSurfaceView = useSurfaceView,
+                    secure = secure,
                     useImageReader = !useSurfaceView && software && shouldUseImageReaderSurface(),
                     emit = ::emitEvent,
                 )
@@ -265,6 +267,8 @@ class ExoPlayerBridge(
         instances.get(playerId)?.attachSurface(surface)
     }
 
+    internal fun isSecure(playerId: Int): Boolean = instances.get(playerId)?.secure == true
+
     internal fun detachSurface(playerId: Int, surface: Surface) {
         instances.get(playerId)?.detachSurface(surface)
     }
@@ -287,6 +291,7 @@ private class ExoPlayerInstance(
     private val software: Boolean,
     private val lowMemory: Boolean,
     val useSurfaceView: Boolean,
+    val secure: Boolean,
     useImageReader: Boolean,
     private val emit: (Int, Map<String, Any?>) -> Unit,
 ) : Player.Listener {

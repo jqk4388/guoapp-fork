@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:duanju_app/playback_preferences.dart';
+import 'package:duanju_app/subtitle_style.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -156,5 +157,49 @@ void main() {
       PlaybackPreferences.fromJson(enabled.toJson()).keepPlayingOnExit,
       isTrue,
     );
+  });
+
+  test('subtitle style falls back to defaults for old payloads', () {
+    final preferences = PlaybackPreferences.fromJson(const {'speed': 1});
+    expect(preferences.subtitleStyle, isA<SubtitleStyle>());
+    expect(preferences.subtitleStyle.scale, 1);
+    expect(preferences.subtitleStyle.font, SubtitleFont.system);
+    expect(preferences.subtitleStyle.color, 0xFFFFFFFF);
+    expect(preferences.subtitleStyle.bold, isTrue);
+    expect(preferences.subtitleStyle.outline, 0);
+    expect(preferences.subtitleStyle.shadow, 3);
+    expect(preferences.subtitleStyle.background, .62);
+    expect(preferences.subtitleStyle.bottom, 0);
+    expect(preferences.subtitleStyle.margin, 0);
+    expect(preferences.subtitleStyle.alignment, SubtitleAlignment.center);
+  });
+
+  test('subtitle style values round trip through json', () {
+    const preferences = PlaybackPreferences(
+      subtitleStyle: SubtitleStyle(
+        scale: 1.4,
+        font: SubtitleFont.sans,
+        color: 0xFFFFE066,
+        bold: false,
+        outline: 2,
+        shadow: 6,
+        background: .5,
+        bottom: .1,
+        margin: .05,
+        alignment: SubtitleAlignment.left,
+      ),
+    );
+    final restored = PlaybackPreferences.fromJson(preferences.toJson());
+    expect(restored.subtitleStyle.toJson(), preferences.subtitleStyle.toJson());
+    expect(restored.subtitleStyle.scale, 1.4);
+    expect(restored.subtitleStyle.font, SubtitleFont.sans);
+    expect(restored.subtitleStyle.color, 0xFFFFE066);
+    expect(restored.subtitleStyle.bold, isFalse);
+    expect(restored.subtitleStyle.outline, 2);
+    expect(restored.subtitleStyle.shadow, 6);
+    expect(restored.subtitleStyle.background, .5);
+    expect(restored.subtitleStyle.bottom, .1);
+    expect(restored.subtitleStyle.margin, .05);
+    expect(restored.subtitleStyle.alignment, SubtitleAlignment.left);
   });
 }

@@ -39,10 +39,14 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
     required super.configuration,
     this.software = false,
     this.lowMemory = false,
+    this.secure = false,
   }) {
     _ensureHandler();
     unawaited(_initialize());
   }
+
+  /// Widevine L1 需要安全解码器，画面必须落在 secure Surface 上。
+  final bool secure;
 
   static const _channel = MethodChannel('duanju/exoplayer');
   static final _instances = <int, AndroidExoPlayer>{};
@@ -100,6 +104,7 @@ class AndroidExoPlayer extends PlatformPlayer implements SeamlessQueuePlayer {
       final result = await _channel.invokeMapMethod<String, dynamic>('create', {
         'software': software,
         'lowMemory': lowMemory,
+        'secure': secure,
       });
       if (_disposed) {
         final createdId = result?['id'];

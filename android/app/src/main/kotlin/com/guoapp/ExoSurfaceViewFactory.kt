@@ -1,6 +1,7 @@
 package com.guoapp
 
 import android.content.Context
+import android.os.Build
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -59,6 +60,9 @@ private class ExoSurfacePlatformView(
             }
         }
     }.apply {
+        if (bridgeProvider()?.isSecure(playerId) == true) {
+            setSecureSurface(this)
+        }
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -103,5 +107,17 @@ private class ExoSurfacePlatformView(
         disposed = true
         surfaceView.holder.removeCallback(holderCallback)
         detach(surfaceView.holder.surface)
+    }
+}
+
+private fun setSecureSurface(view: SurfaceView) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        view.setSecure(true)
+        return
+    }
+    runCatching {
+        SurfaceView::class.java
+            .getMethod("setSecure", Boolean::class.javaPrimitiveType)
+            .invoke(view, true)
     }
 }

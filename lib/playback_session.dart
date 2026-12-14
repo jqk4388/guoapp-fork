@@ -16,6 +16,7 @@ import 'ios_mpv_queue_player.dart';
 import 'local_store.dart';
 import 'media_controls.dart';
 import 'models.dart';
+import 'source_account.dart';
 import 'playback_loader.dart';
 import 'playback_preferences.dart';
 import 'playback_preloader.dart';
@@ -106,8 +107,10 @@ class PlaybackSession extends ChangeNotifier {
       ..setBlockedWords(preferences.danmakuWords);
     subtitles.addListener(notifyListeners);
     subtitleOverlay.addListener(notifyListeners);
+    subtitleOverlay.style = preferences.subtitleStyle;
     store.addListener(_accessChanged);
     store.addListener(_syncDanmakuOptions);
+    store.addListener(_syncSubtitleStyle);
     store.addListener(_syncMedia);
     if (Platform.isIOS && !kReleaseMode) {
       for (final target in [_player, ?_standby]) {
@@ -121,6 +124,12 @@ class PlaybackSession extends ChangeNotifier {
       const Duration(seconds: 30),
       (_) => saveProgress(quiet: true),
     );
+    if (sourceAccountAvailable(detail.drama.source)) {
+      _keepAliveTimer = Timer.periodic(
+        const Duration(minutes: 20),
+        (_) => _keepAccountAlive(),
+      );
+    }
     if (Platform.isMacOS || Platform.isLinux) _exitTrackedSessions.add(this);
     unawaited(play(index, position: position, playWhenReady: autoplay));
   }
@@ -334,7 +343,7 @@ class PlaybackSession extends ChangeNotifier {
   Player? _standby;
   final Player Function()? _nativeFallback;
   /// Android 上从 mpv 主动升级到 ExoPlayer 的构造器（license-based DRM 片源需要）。
-  final Player Function()? _nativeUpgrade;
+  final Player Function(bool secure)? _nativeUpgrade;
   bool _engineFellBack = false;
   /// 全平台字幕控制器：内嵌轨 + 外挂轨统一选择。
   final SubtitleController subtitles = SubtitleController();
@@ -357,6 +366,7 @@ class PlaybackSession extends ChangeNotifier {
   Timer? _standbyIdleTimer;
   Timer? _resumeTimer;
   Timer? _seekWatchdog;
+  Timer? _keepAliveTimer;
   DateTime? _pausedSince;
   DateTime? _sleepAt;
   int _sleepMinutes = 0;
@@ -433,7 +443,16 @@ class PlaybackSession extends ChangeNotifier {
   bool get _needsDRMEngineUpgrade =>
       _nativeUpgrade != null &&
       !_engineFellBack &&
-      player.platform is! AndroidExoPlayer;
+      (player.platform is! AndroidExoPlayer ||
+          !(player.platform as AndroidExoPlayer).secure);
+
+  /// 站点会话多为闲置即过期的滑动会话，播放期间定时刷新账号状态续期。
+  Future<void> _keepAccountAlive() async {
+    if (_closed) return;
+    try {
+      await repository.sourceAccount(detail.drama.source);
+    } catch (_) {}
+  }
 
   /// 供播放设置面板调用：切换字幕（关闭 / 自动 / 内嵌轨 / 外挂轨）。
   Future<void> selectSubtitle(SubtitleChoice choice) async {
@@ -676,6 +695,28 @@ class PlaybackSession extends ChangeNotifier {
     final preferences = store.playbackPreferences;
     danmaku.setMergeWindow(preferences.danmakuMerge);
     danmaku.setBlockedWords(preferences.danmakuWords);
+  }
+
+  /// 外挂字幕由 Flutter 叠层按样式绘制；内嵌字幕在 mpv 引擎上由 mpv 自己绘制，
+  /// 这里把同一份样式换算成 sub-* 属性同步给当前与备用的 mpv 实例。
+  void _syncSubtitleStyle() {
+    if (_closed) return;
+    final style = store.playbackPreferences.subtitleStyle;
+    if (style == subtitleOverlay.style) return;
+    subtitleOverlay.style = style;
+    for (final target in [_player, ?_standby]) {
+      unawaited(_applySubtitleStyle(target.platform));
+    }
+  }
+
+  Future<void> _applySubtitleStyle(PlatformPlayer? platform) async {
+    if (platform is! NativePlayer) return;
+    for (final entry in store.playbackPreferences.subtitleStyle
+        .mpvProperties.entries) {
+      await platform
+          .setProperty(entry.key, entry.value)
+          .catchError((Object _) {});
+    }
   }
 
   void _sync() {
@@ -1181,6 +1222,7 @@ class PlaybackSession extends ChangeNotifier {
     if (Platform.isIOS) {
       await platform.setProperty('vid', _videoHidden ? 'no' : 'auto');
     }
+    await _applySubtitleStyle(platform);
   }
 
   Future<void> play(
@@ -1698,7 +1740,7 @@ class PlaybackSession extends ChangeNotifier {
     _diary('[Play] 片源需要 license-based DRM，改用 ExoPlayer 播放');
     _dropQueuedNext();
     _dropStandby();
-    final next = create();
+    final next = create(plan.hasDRM);
     _player = next;
     _bind();
     subtitles.setPlan(plan);
@@ -2423,10 +2465,13 @@ class PlaybackSession extends ChangeNotifier {
     _generation++;
     store.removeListener(_accessChanged);
     store.removeListener(_syncDanmakuOptions);
+    store.removeListener(_syncSubtitleStyle);
     store.removeListener(_syncMedia);
     MediaControls.instance.release(this);
     _saveTimer?.cancel();
     _saveTimer = null;
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = null;
     _healthTimer?.cancel();
     _healthTimer = null;
     _errorTimer?.cancel();

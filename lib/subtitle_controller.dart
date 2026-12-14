@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 
+import 'android_exo_player.dart';
 import 'app_language.dart';
 import 'models.dart';
 
@@ -131,7 +132,9 @@ class SubtitleController extends ChangeNotifier {
         }
       case SubtitleChoiceKind.external:
         final subtitle = choice.external;
-        if (subtitle != null && subtitle.effectiveUrl.isNotEmpty) {
+        if (subtitle == null || subtitle.effectiveUrl.isEmpty) return;
+        if (player.platform is AndroidExoPlayer) {
+          // ExoPlayer 侧把外挂字幕作为文本轨加载，cues 经 Dart 叠层显示。
           await player.setSubtitleTrack(
             SubtitleTrack.uri(
               subtitle.effectiveUrl,
@@ -139,6 +142,10 @@ class SubtitleController extends ChangeNotifier {
               language: subtitle.language.isEmpty ? null : subtitle.language,
             ),
           );
+        } else {
+          // mpv 引擎下外挂字幕统一由 Dart 叠层按用户样式绘制，
+          // 不再交给 mpv 原生渲染，避免同一字幕被画两遍。
+          await player.setSubtitleTrack(SubtitleTrack.no());
         }
     }
   }

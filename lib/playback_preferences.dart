@@ -4,6 +4,7 @@ import 'dart:ui' show Size;
 import 'app_language.dart';
 import 'catalog_sort.dart';
 import 'desktop_player_bindings.dart';
+import 'subtitle_style.dart';
 
 const playbackSpeeds = [.5, .75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0];
 const boostSpeeds = [1.5, 2.0, 2.5, 3.0, 4.0];
@@ -130,6 +131,7 @@ class PlaybackPreferences {
     this.backgroundPlayback = false,
     this.keepPlayingOnExit = false,
     this.videoFit = VideoFit.auto,
+    this.subtitleStyle = const SubtitleStyle(),
     this.desktopBindings = const DesktopPlayerBindings(),
   });
 
@@ -169,6 +171,7 @@ class PlaybackPreferences {
   final bool backgroundPlayback;
   final bool keepPlayingOnExit;
   final VideoFit videoFit;
+  final SubtitleStyle subtitleStyle;
   final DesktopPlayerBindings desktopBindings;
 
   bool preopens({required bool television}) => preopen ?? !television;
@@ -207,6 +210,7 @@ class PlaybackPreferences {
     bool? backgroundPlayback,
     bool? keepPlayingOnExit,
     VideoFit? videoFit,
+    SubtitleStyle? subtitleStyle,
     DesktopPlayerBindings? desktopBindings,
   }) => PlaybackPreferences(
     speed: speed ?? this.speed,
@@ -242,6 +246,7 @@ class PlaybackPreferences {
     backgroundPlayback: backgroundPlayback ?? this.backgroundPlayback,
     keepPlayingOnExit: keepPlayingOnExit ?? this.keepPlayingOnExit,
     videoFit: videoFit ?? this.videoFit,
+    subtitleStyle: subtitleStyle ?? this.subtitleStyle,
     desktopBindings: desktopBindings ?? this.desktopBindings,
   );
 
@@ -280,6 +285,7 @@ class PlaybackPreferences {
     'backgroundPlayback': backgroundPlayback,
     if (keepPlayingOnExit) 'keepPlayingOnExit': keepPlayingOnExit,
     'videoFit': videoFit.name,
+    if (!subtitleStyle.isDefault) 'subtitle': subtitleStyle.toJson(),
     if (!desktopBindings.isDefault) 'desktopBindings': desktopBindings.toJson(),
   };
 
@@ -351,6 +357,7 @@ class PlaybackPreferences {
       backgroundPlayback: value['backgroundPlayback'] as bool? ?? false,
       keepPlayingOnExit: value['keepPlayingOnExit'] as bool? ?? false,
       videoFit: VideoFit.values.asNameMap()[value['videoFit']] ?? VideoFit.auto,
+      subtitleStyle: SubtitleStyle.fromJson(value['subtitle']),
       desktopBindings: DesktopPlayerBindings.fromJson(value['desktopBindings']),
     );
   }
