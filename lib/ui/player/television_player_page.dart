@@ -514,7 +514,6 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
                     ),
                     SubtitleOverlay(
                       controller: _session.subtitleOverlay,
-                      bottom: 110,
                       television: true,
                       video: _session.videoSize,
                       fit: _session.videoFit,

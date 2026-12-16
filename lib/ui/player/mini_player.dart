@@ -47,7 +47,7 @@ class PictureInPictureView extends StatelessWidget {
     listenable: handle.session,
     builder: (context, _) {
       final session = handle.session;
-      return ColoredBox(
+      return Material(
         color: Colors.black,
         child: Stack(
           fit: StackFit.expand,
@@ -57,7 +57,6 @@ class PictureInPictureView extends StatelessWidget {
               controller: session.subtitleOverlay,
               video: session.videoSize,
               fit: session.videoFit,
-              bottom: 8,
             ),
             if (session.loading || session.ready && session.stalled) _spinner,
           ],
@@ -186,7 +185,6 @@ class _MiniWindowViewState extends State<MiniWindowView> {
             controller: session.subtitleOverlay,
             video: session.videoSize,
             fit: session.videoFit,
-            bottom: 28,
           ),
           if (!_passthrough)
             GestureDetector(

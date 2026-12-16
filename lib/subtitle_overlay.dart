@@ -234,6 +234,9 @@ Widget subtitleText(
     fontFamily: style.font.family,
     fontWeight: style.bold ? FontWeight.w600 : FontWeight.w400,
     height: 1.35,
+    // 画中画 / 小窗视图可能没有 Material 祖先，此时 Text 会继承 Flutter 的
+    // _errorTextStyle（黄色双下划线）；显式关掉装饰，保证任意叠层下样式一致。
+    decoration: TextDecoration.none,
     shadows: [
       if (style.shadow > 0)
         Shadow(
@@ -285,7 +288,6 @@ class SubtitleOverlay extends StatelessWidget {
   const SubtitleOverlay({
     super.key,
     required this.controller,
-    this.bottom = 76,
     this.television = false,
     this.video,
     this.fit = VideoFit.auto,
@@ -293,8 +295,6 @@ class SubtitleOverlay extends StatelessWidget {
 
   final SubtitleOverlayController controller;
 
-  /// 字幕与画面底部之间的最小留白，避开各形态播放器的进度条与控制栏。
-  final double bottom;
   final bool television;
 
   /// 视频原始尺寸与填充方式。字幕相对「实际画面矩形」定位，而不是整块屏幕，
@@ -330,9 +330,10 @@ class SubtitleOverlay extends StatelessWidget {
               SubtitleAlignment.center => Alignment.center,
               SubtitleAlignment.right => Alignment.centerRight,
             };
-            // style.bottom 是相对画面高度的「上移」比例，与设置页预览一致。
+            // style.bottom 是相对画面高度的「上移」比例，与设置页预览一致；
+            // 基准留白同样按画面高度取，使 bottom = 0 时字幕底边落在画面 95% 处。
             final lift = height * style.bottom;
-            final clearance = math.min(bottom, height / 3);
+            final clearance = height * subtitleBottomInset;
             return Stack(
               children: [
                 Positioned(

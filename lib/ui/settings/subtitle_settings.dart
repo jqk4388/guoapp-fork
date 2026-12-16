@@ -41,7 +41,7 @@ class SubtitleStylePreview extends StatelessWidget {
             Positioned(
               left: 12 + side,
               right: 12 + side,
-              bottom: 16 + height * style.bottom,
+              bottom: height * (subtitleBottomInset + style.bottom),
               child: Align(
                 alignment: alignment,
                 child: subtitleText(

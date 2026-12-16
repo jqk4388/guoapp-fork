@@ -612,7 +612,6 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
             SubtitleOverlay(
               key: const ValueKey('subtitles'),
               controller: session.subtitleOverlay,
-              bottom: 120,
               video: session.videoSize,
               fit: session.videoFit,
             ),

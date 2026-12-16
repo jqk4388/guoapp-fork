@@ -57,6 +57,12 @@ const subtitleBackgroundMax = .9;
 const subtitleBottomMin = 0.0;
 const subtitleBottomMax = .5;
 
+/// 字幕底边与画面底边之间的最小留白，占画面高度的比例。
+/// style.bottom = 0 时字幕底边正好落在画面 95% 处；所有形态（手机 / 平板 /
+/// 电视 / 小窗）与设置页预览、mpv 属性都以此为基准，避免固定像素避让在不同
+/// 画面高度上把字幕推到画面中部。
+const subtitleBottomInset = .05;
+
 const subtitleMarginMin = 0.0;
 const subtitleMarginMax = .3;
 
@@ -177,7 +183,7 @@ class SubtitleStyle {
     'sub-back-color': background <= 0
         ? '#00000000'
         : '#${(background * 255).round().toRadixString(16).padLeft(2, '0').toUpperCase()}000000',
-    'sub-margin-y': '${(720 * bottom).round() + 22}',
+    'sub-margin-y': '${(720 * (bottom + subtitleBottomInset)).round()}',
     'sub-margin-x': '${(720 * margin).round() + 25}',
     'sub-align-x': alignment.name,
     'sub-use-margins': 'yes',
