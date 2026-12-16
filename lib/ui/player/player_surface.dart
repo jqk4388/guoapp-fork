@@ -455,7 +455,11 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               fit: _session.videoFit,
               style: _session.danmakuStyle,
             ),
-            SubtitleOverlay(controller: _session.subtitleOverlay),
+            SubtitleOverlay(
+              controller: _session.subtitleOverlay,
+              video: _session.videoSize,
+              fit: _session.videoFit,
+            ),
             if (widget.touch)
               Listener(
                 behavior: HitTestBehavior.translucent,

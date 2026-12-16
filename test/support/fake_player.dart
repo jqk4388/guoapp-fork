@@ -29,6 +29,8 @@ class FakeSeamlessPlatform extends PlatformPlayer
     String url, {
     Map<String, String> headers = const {},
     required String tag,
+    Map<String, Object?>? drm,
+    List<Map<String, Object?>>? subtitles,
   }) async {
     if (enqueueError case final error?) throw error;
     queued.add((url: url, headers: headers, tag: tag));

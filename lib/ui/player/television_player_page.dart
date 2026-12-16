@@ -516,6 +516,8 @@ class _TelevisionPlayerPageState extends State<TelevisionPlayerPage>
                       controller: _session.subtitleOverlay,
                       bottom: 110,
                       television: true,
+                      video: _session.videoSize,
+                      fit: _session.videoFit,
                     ),
                     Positioned.fill(
                       child: GestureDetector(

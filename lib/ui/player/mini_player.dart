@@ -9,6 +9,7 @@ import '../../app_language.dart';
 import '../../picture_in_picture.dart';
 import '../../desktop_player_bindings.dart';
 import '../../playback_session.dart';
+import '../../subtitle_overlay.dart';
 import '../widgets/contained_slider.dart';
 import '../widgets/focus_ring.dart';
 import 'playback_handle.dart';
@@ -52,6 +53,12 @@ class PictureInPictureView extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             _video(handle),
+            SubtitleOverlay(
+              controller: session.subtitleOverlay,
+              video: session.videoSize,
+              fit: session.videoFit,
+              bottom: 8,
+            ),
             if (session.loading || session.ready && session.stalled) _spinner,
           ],
         ),
@@ -175,6 +182,12 @@ class _MiniWindowViewState extends State<MiniWindowView> {
         fit: StackFit.expand,
         children: [
           _video(widget.handle),
+          SubtitleOverlay(
+            controller: session.subtitleOverlay,
+            video: session.videoSize,
+            fit: session.videoFit,
+            bottom: 28,
+          ),
           if (!_passthrough)
             GestureDetector(
               behavior: HitTestBehavior.opaque,

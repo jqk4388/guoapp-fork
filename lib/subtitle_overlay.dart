@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'models.dart';
+import 'playback_preferences.dart';
 import 'subtitle_style.dart';
 
 /// 一条字幕（时间单位为秒）。
@@ -124,6 +125,7 @@ class SubtitleOverlayController extends ChangeNotifier {
   double _position = 0;
   int _generation = 0;
   bool _loading = false;
+  bool _externalActive = false;
   SubtitleStyle _style = const SubtitleStyle();
 
   String get text => _text;
@@ -138,18 +140,31 @@ class SubtitleOverlayController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 切集时调用：立即丢弃上一集的字幕文本与在途加载，避免旧 cue 与新集叠加。
+  void reset() {
+    _generation++;
+    _cues = const [];
+    _text = '';
+    _nativeText = '';
+    _loading = false;
+    _externalActive = false;
+    notifyListeners();
+  }
+
   Future<void> load(PlaybackSubtitle? subtitle) async {
     final generation = ++_generation;
     _cues = const [];
     _text = '';
-    if (subtitle == null || subtitle.effectiveUrl.isEmpty) {
+    final current = subtitle;
+    _externalActive = current != null && current.effectiveUrl.isNotEmpty;
+    if (current == null || current.effectiveUrl.isEmpty) {
       _loading = false;
       notifyListeners();
       return;
     }
     _loading = true;
     notifyListeners();
-    final body = await fetchSubtitleBody(subtitle);
+    final body = await fetchSubtitleBody(current);
     if (generation != _generation) return;
     _cues = parseSubtitleCues(body);
     _loading = false;
@@ -158,6 +173,9 @@ class SubtitleOverlayController extends ChangeNotifier {
   }
 
   void setNativeText(String value) {
+    // 外挂字幕由本控制器自行渲染；忽略原生轨 cue，避免切换到外挂轨时
+    // 上一集/预加载集的原生 cue 与外挂文本叠加。
+    if (_externalActive) return;
     final next = value.trim();
     if (next == _nativeText) return;
     _nativeText = next;
@@ -269,46 +287,86 @@ class SubtitleOverlay extends StatelessWidget {
     required this.controller,
     this.bottom = 76,
     this.television = false,
+    this.video,
+    this.fit = VideoFit.auto,
   });
 
   final SubtitleOverlayController controller;
 
-  /// 距离底部的最小距离，避开各形态播放器的进度条与控制栏。
+  /// 字幕与画面底部之间的最小留白，避开各形态播放器的进度条与控制栏。
   final double bottom;
   final bool television;
 
+  /// 视频原始尺寸与填充方式。字幕相对「实际画面矩形」定位，而不是整块屏幕，
+  /// 否则同一设置在不同宽高比的手机 / 平板 / 电视上会落在画面的不同高度。
+  final Size? video;
+  final VideoFit fit;
+
   @override
   Widget build(BuildContext context) {
-    final style = controller.style;
-    final size = MediaQuery.sizeOf(context);
-    final side = math.max(television ? 64.0 : 20.0, size.width * style.margin);
-    final alignment = switch (style.alignment) {
-      SubtitleAlignment.left => Alignment.centerLeft,
-      SubtitleAlignment.center => Alignment.center,
-      SubtitleAlignment.right => Alignment.centerRight,
-    };
-    return Positioned(
-      left: side,
-      right: side,
-      bottom: math.max(bottom, size.height * style.bottom),
+    return Positioned.fill(
       child: IgnorePointer(
-        child: ListenableBuilder(
-          listenable: controller,
-          builder: (context, _) {
-            final text = controller.display;
-            if (text.isEmpty) return const SizedBox.shrink();
-            return Align(
-              alignment: alignment,
-              child: subtitleText(
-                text,
-                style: style,
-                baseSize: subtitleBaseSize(context, television: television),
-                maxWidth: television ? 1100 : 720,
-                padding: EdgeInsets.symmetric(
-                  horizontal: television ? 18 : 12,
-                  vertical: television ? 10 : 7,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final box = constraints.biggest;
+            if (!box.isFinite || box.isEmpty) return const SizedBox.shrink();
+            final shown = (video == null ? VideoFit.auto : fit).size(
+              box,
+              video ?? const Size(9, 16),
+              MediaQuery.devicePixelRatioOf(context),
+            );
+            final width = math.min(box.width, shown.width);
+            final height = math.min(box.height, shown.height);
+            // 画面在 Stack 中居中，四周留黑边；字幕贴着画面底边而非屏幕底边。
+            final videoLeft = (box.width - width) / 2;
+            final videoTop = (box.height - height) / 2;
+            final style = controller.style;
+            final side = math.max(
+              television ? 64.0 : 20.0,
+              width * style.margin,
+            );
+            final alignment = switch (style.alignment) {
+              SubtitleAlignment.left => Alignment.centerLeft,
+              SubtitleAlignment.center => Alignment.center,
+              SubtitleAlignment.right => Alignment.centerRight,
+            };
+            // style.bottom 是相对画面高度的「上移」比例，与设置页预览一致。
+            final lift = height * style.bottom;
+            final clearance = math.min(bottom, height / 3);
+            return Stack(
+              children: [
+                Positioned(
+                  left: videoLeft + side,
+                  right: box.width - videoLeft - width + side,
+                  bottom: videoTop + clearance + lift,
+                  child: ListenableBuilder(
+                    listenable: controller,
+                    builder: (context, _) {
+                      final text = controller.display;
+                      if (text.isEmpty) return const SizedBox.shrink();
+                      return Align(
+                        alignment: alignment,
+                        child: subtitleText(
+                          text,
+                          style: style,
+                          baseSize: subtitleBaseSize(
+                            context,
+                            television: television,
+                          ),
+                          maxWidth: math.min(
+                            television ? 1100.0 : 720.0,
+                            width,
+                          ),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: television ? 18 : 12,
+                            vertical: television ? 10 : 7,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ),
-              ),
+              ],
             );
           },
         ),

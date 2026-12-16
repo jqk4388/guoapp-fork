@@ -613,6 +613,8 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
               key: const ValueKey('subtitles'),
               controller: session.subtitleOverlay,
               bottom: 120,
+              video: session.videoSize,
+              fit: session.videoFit,
             ),
             SwipeControls(
               key: const ValueKey('gestures'),

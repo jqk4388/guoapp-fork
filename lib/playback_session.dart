@@ -470,6 +470,15 @@ class PlaybackSession extends ChangeNotifier {
 
   bool get subtitlesAvailable => subtitles.hasTracks;
 
+  /// 切换剧集后把字幕控制器与叠层整体重置到新 plan。
+  /// 无缝队列切集 / standby 互换不会走 play() 的常规分支，必须在这里
+  /// 同步，否则上一集的外挂 cue 与预加载集的原生 cue 会同时显示。
+  void _applyPlanSubtitles(PlaybackPlan plan) {
+    subtitleOverlay.reset();
+    subtitles.setPlan(plan);
+    _applySubtitleOverlay();
+  }
+
   /// 把当前字幕选择同步到画面渲染；切换后立即重新加载对应语言的字幕。
   void _applySubtitleOverlay() {
     SubtitleChoice? choice;
@@ -1339,8 +1348,7 @@ class PlaybackSession extends ChangeNotifier {
           return;
         }
         if (plan.url.isEmpty) throw AppFailure(tr('站源未返回播放地址，请重试'));
-        subtitles.setPlan(plan);
-        _applySubtitleOverlay();
+        _applyPlanSubtitles(plan);
         _diary(
           '[Play] 线路 ${plan.routeIndex + 1}/${plan.routeCount} 清晰度 ${plan.quality} '
           '外挂字幕 ${plan.subtitles.length} 引擎 ${player.platform.runtimeType} '
@@ -1467,6 +1475,7 @@ class PlaybackSession extends ChangeNotifier {
     final stopping = previous.stop().catchError((Object _) {});
     if (previousPlan != null) unawaited(_release(previousPlan.session));
     danmaku.setPlan(plan);
+    _applyPlanSubtitles(plan);
     _notify();
     _syncDanmaku();
     try {
@@ -1616,6 +1625,7 @@ class PlaybackSession extends ChangeNotifier {
     _acceptErrors = true;
     if (previousPlan != null) unawaited(_release(previousPlan.session));
     danmaku.setPlan(plan);
+    _applyPlanSubtitles(plan);
     _notify();
     _syncDanmaku();
   }
