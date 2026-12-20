@@ -162,6 +162,7 @@ typedef InteractiveWafVerifier =
     Future<Map<String, String>> Function({
       required String url,
       required String userAgent,
+      required List<Map<String, dynamic>> cookies,
     });
 
 InteractiveWafVerifier? interactiveWafVerifier;
@@ -1496,11 +1497,29 @@ class NativeRepository extends AppRepository {
         if (verify == null) {
           throw AppFailure(tr('需要完成滑块验证才能加载作品详情'));
         }
+        var initialCookies = <Map<String, dynamic>>[];
+        try {
+          final exported = await _call({
+            'action': 'sourceAccount',
+            'source': drama.source,
+            'command': 'web_cookies',
+          });
+          final rows = exported['cookies'];
+          if (rows is List) {
+            initialCookies = [
+              for (final row in rows)
+                if (row is Map) Map<String, dynamic>.from(row),
+            ];
+          }
+        } catch (_) {
+          // 没有可导出的会话时继续打开验证页，由用户在页面内完成验证。
+        }
         final Map<String, String> cookies;
         try {
           cookies = await verify(
             url: challenge.url,
             userAgent: challenge.userAgent,
+            cookies: initialCookies,
           );
         } on AppFailure catch (failure) {
           if (failure.message == '已取消滑块验证') {

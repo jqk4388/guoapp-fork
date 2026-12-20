@@ -84,6 +84,7 @@ class WebVerify {
   Future<Map<String, String>> verifyWaf({
     required String url,
     required String userAgent,
+    List<Map<String, dynamic>> cookies = const [],
   }) async {
     if (!supported) {
       throw AppFailure('当前平台没有浏览器内核，无法完成验证');
@@ -92,7 +93,7 @@ class WebVerify {
     if (host == null) {
       throw AppFailure('浏览器内核没有就绪，请回到首页后重试');
     }
-    return host.verifyWaf(url: url, userAgent: userAgent);
+    return host.verifyWaf(url: url, userAgent: userAgent, cookies: cookies);
   }
 
   static const playerHosts = {
@@ -224,10 +225,11 @@ class WebVerifyHostState extends State<WebVerifyHost> {
   Future<Map<String, String>> verifyWaf({
     required String url,
     required String userAgent,
+    List<Map<String, dynamic>> cookies = const [],
   }) async {
     final active = _wafJob;
     if (active != null) {
-      if (_wafUrl == url) return active.future;
+      if (_wafUrl == url || _wafUrl.isEmpty) return active.future;
       throw AppFailure('请先完成当前滑块验证');
     }
     if (_job != null) {
@@ -235,16 +237,61 @@ class WebVerifyHostState extends State<WebVerifyHost> {
     }
     final completer = Completer<Map<String, String>>();
     _wafJob = completer;
-    _wafUrl = url;
-    _wafUserAgent = userAgent;
+    _wafUrl = '';
+    _wafUserAgent = '';
     _wafRefreshToken = 0;
-    _wafStatus = '正在打开作品页，请稍候…';
+    _wafStatus = '正在同步登录状态…';
     _wafTimeout?.cancel();
     _wafTimeout = Timer(const Duration(minutes: 5), () {
       _failWaf('滑块验证超时，请重试加载详情');
     });
     if (mounted) setState(() {});
+    await _seedWafCookies(cookies);
+    if (!identical(_wafJob, completer)) return completer.future;
+    _wafUrl = url;
+    _wafUserAgent = userAgent;
+    _wafStatus = '正在打开作品页，请稍候…';
+    if (mounted) setState(() {});
     return completer.future;
+  }
+
+  /// 验证 WebView 是独立的临时会话，先把模块当前登录态同步进去，
+  /// 否则会出现“App 已登录，但验证页仍是未登录”的情况。
+  Future<void> _seedWafCookies(List<Map<String, dynamic>> cookies) async {
+    final manager = CookieManager.instance();
+    try {
+      await manager.deleteAllCookies();
+    } catch (_) {
+      // 清理旧验证会话失败时继续尝试写入当前会话。
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final raw in cookies) {
+      final name = '${raw['name'] ?? ''}'.trim();
+      final value = '${raw['value'] ?? ''}';
+      if (name.isEmpty || value.isEmpty) continue;
+      int? expiresDate;
+      final rawExpires = raw['expires'] ?? raw['expiresDate'];
+      if (rawExpires is num) {
+        var millis = rawExpires.toInt();
+        if (millis > 0) {
+          if (millis < 100000000000) millis *= 1000;
+          if (millis > now) expiresDate = millis;
+        }
+      }
+      try {
+        await manager.setCookie(
+          url: WebUri('https://www.xinpianchang.com/'),
+          name: name,
+          value: value,
+          domain: '.xinpianchang.com',
+          path: '/',
+          expiresDate: expiresDate,
+          isSecure: true,
+        );
+      } catch (_) {
+        // 单个 Cookie 写入失败不应中断其余会话 Cookie 的同步。
+      }
+    }
   }
 
   void _setWafStatus(String text) {
