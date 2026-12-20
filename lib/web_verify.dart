@@ -38,10 +38,16 @@ class WebVerify {
 
   WebVerifyHostState? _host;
 
-  void _attach(WebVerifyHostState host) => _host = host;
+  void _attach(WebVerifyHostState host) {
+    _host = host;
+    interactiveWafVerifier = host.verifyWaf;
+  }
 
   void _detach(WebVerifyHostState host) {
-    if (identical(_host, host)) _host = null;
+    if (identical(_host, host)) {
+      _host = null;
+      interactiveWafVerifier = null;
+    }
   }
 
   bool get ready => _host != null;
@@ -75,6 +81,20 @@ class WebVerify {
 
   void cancel() => _host?.cancel();
 
+  Future<Map<String, String>> verifyWaf({
+    required String url,
+    required String userAgent,
+  }) async {
+    if (!supported) {
+      throw AppFailure('当前平台没有浏览器内核，无法完成验证');
+    }
+    final host = _host;
+    if (host == null) {
+      throw AppFailure('浏览器内核没有就绪，请回到首页后重试');
+    }
+    return host.verifyWaf(url: url, userAgent: userAgent);
+  }
+
   static const playerHosts = {
     'mxdrop.to',
     'mxdrop.click',
@@ -96,7 +116,8 @@ class WebVerify {
     'streamtape.to',
   };
 
-  static bool isShortHost(String host) => shortHosts.contains(host.toLowerCase());
+  static bool isShortHost(String host) =>
+      shortHosts.contains(host.toLowerCase());
 
   /// 落地页是不是真正的播放器站点（中间广告页不算）。
   static bool isPlayerHost(String host) {
@@ -106,7 +127,9 @@ class WebVerify {
     for (final player in playerHosts) {
       if (name.endsWith('.$player')) return true;
     }
-    return name.contains('mxcontent') || name.contains('cloudatacdn') || name.contains('doodcdn');
+    return name.contains('mxcontent') ||
+        name.contains('cloudatacdn') ||
+        name.contains('doodcdn');
   }
 
   static bool isBlockedHost(String host) {
@@ -139,6 +162,13 @@ class WebVerifyHostState extends State<WebVerifyHost> {
   int _advanceAttempts = 0;
   String _advancedFrom = '';
   String _status = '';
+  Completer<Map<String, String>>? _wafJob;
+  String _wafUrl = '';
+  String _wafUserAgent = '';
+  String _wafStatus = '';
+  int _wafRefreshToken = 0;
+  Timer? _wafTimeout;
+  Timer? _wafCheck;
 
   @override
   void initState() {
@@ -151,10 +181,17 @@ class WebVerifyHostState extends State<WebVerifyHost> {
     WebVerify.instance._detach(this);
     _timeout?.cancel();
     _retry?.cancel();
+    _wafTimeout?.cancel();
+    _wafCheck?.cancel();
     final job = _job;
     _job = null;
     if (job != null && !job.isCompleted) {
       job.completeError(AppFailure('验证已取消'));
+    }
+    final wafJob = _wafJob;
+    _wafJob = null;
+    if (wafJob != null && !wafJob.isCompleted) {
+      wafJob.completeError(AppFailure('验证已取消'));
     }
     super.dispose();
   }
@@ -182,6 +219,172 @@ class WebVerifyHostState extends State<WebVerifyHost> {
   void cancel() {
     if (_job == null) return;
     _complete('', '已取消验证');
+  }
+
+  Future<Map<String, String>> verifyWaf({
+    required String url,
+    required String userAgent,
+  }) async {
+    final active = _wafJob;
+    if (active != null) {
+      if (_wafUrl == url) return active.future;
+      throw AppFailure('请先完成当前滑块验证');
+    }
+    if (_job != null) {
+      throw AppFailure('上一次验证还没结束，请稍后重试');
+    }
+    final completer = Completer<Map<String, String>>();
+    _wafJob = completer;
+    _wafUrl = url;
+    _wafUserAgent = userAgent;
+    _wafRefreshToken = 0;
+    _wafStatus = '正在打开作品页，请稍候…';
+    _wafTimeout?.cancel();
+    _wafTimeout = Timer(const Duration(minutes: 5), () {
+      _failWaf('滑块验证超时，请重试加载详情');
+    });
+    if (mounted) setState(() {});
+    return completer.future;
+  }
+
+  void _setWafStatus(String text) {
+    if (mounted) setState(() => _wafStatus = text);
+  }
+
+  void _refreshWaf() {
+    if (_wafJob == null) return;
+    _wafCheck?.cancel();
+    _wafCheck = null;
+    _wafRefreshToken++;
+    _setWafStatus('正在重新加载验证页…');
+  }
+
+  void _finishWaf(Map<String, String> cookies) {
+    final job = _wafJob;
+    _wafJob = null;
+    _wafTimeout?.cancel();
+    _wafTimeout = null;
+    _wafCheck?.cancel();
+    _wafCheck = null;
+    if (mounted) {
+      setState(() {
+        _wafUrl = '';
+        _wafUserAgent = '';
+        _wafStatus = '';
+      });
+    }
+    if (job != null && !job.isCompleted) job.complete(cookies);
+  }
+
+  void _failWaf(String message) {
+    final job = _wafJob;
+    _wafJob = null;
+    _wafTimeout?.cancel();
+    _wafTimeout = null;
+    _wafCheck?.cancel();
+    _wafCheck = null;
+    if (mounted) {
+      setState(() {
+        _wafUrl = '';
+        _wafUserAgent = '';
+        _wafStatus = '';
+      });
+    }
+    if (job != null && !job.isCompleted) {
+      job.completeError(AppFailure(message));
+    }
+  }
+
+  Future<String> _inspectWaf(InAppWebViewController controller) async {
+    try {
+      final state = await controller.evaluateJavascript(
+        source: '''
+(function () {
+  var node = document.getElementById('__NEXT_DATA__');
+  if (node) {
+    try {
+      var data = JSON.parse(node.textContent || '');
+      var detail = data && data.props && data.props.pageProps && data.props.pageProps.detail;
+      if (detail && detail.id) return 'ready';
+    } catch (_) {}
+  }
+  if (document.getElementById('wafCaptchaVerifyData')
+    || document.getElementById('TTGCaptcha')
+    || document.querySelector('[class*="captcha"], [id*="captcha"]')) return 'challenge';
+  var text = document.body ? document.body.innerText : '';
+  if (/安全验证|拖动滑块|请完成验证|滑动拼图/.test(text)) return 'challenge';
+  return 'loading';
+})();
+''',
+      );
+      return state is String ? state : 'loading';
+    } catch (_) {
+      return 'loading';
+    }
+  }
+
+  Future<Map<String, String>> _readWafCookies(
+    InAppWebViewController controller,
+    String url,
+  ) async {
+    final rows = await CookieManager.instance().getCookies(
+      url: WebUri(url),
+      webViewController: controller,
+    );
+    final cookies = <String, String>{};
+    for (final row in rows) {
+      final name = row.name.trim();
+      if (name.isEmpty || row.value.isEmpty) continue;
+      cookies[name] = row.value;
+    }
+    return cookies;
+  }
+
+  Future<void> _evaluateWaf(
+    InAppWebViewController controller,
+    String current, [
+    int remaining = 20,
+  ]) async {
+    if (_wafJob == null) return;
+    final state = await _inspectWaf(controller);
+    if (_wafJob == null) return;
+    if (state == 'ready') {
+      try {
+        final cookies = await _readWafCookies(controller, current);
+        if (_wafJob == null) return;
+        if (cookies.isEmpty) {
+          _failWaf('未读取到验证凭据，请点击刷新重试');
+          return;
+        }
+        _finishWaf(cookies);
+      } catch (_) {
+        _failWaf('读取验证凭据失败，请点击刷新重试');
+      }
+      return;
+    }
+    _setWafStatus(
+      state == 'challenge' ? '请拖动下方滑块完成安全验证，通过后会自动继续加载作品' : '正在等待作品页加载…',
+    );
+    _wafCheck?.cancel();
+    _wafCheck = Timer(const Duration(milliseconds: 800), () {
+      if (_wafJob == null) return;
+      if (remaining > 1) {
+        unawaited(_evaluateWaf(controller, current, remaining - 1));
+      }
+    });
+  }
+
+  Future<void> _handleWafStop(
+    InAppWebViewController controller,
+    WebUri? url,
+  ) async {
+    if (_wafJob == null) return;
+    final current = url?.toString() ?? '';
+    final uri = Uri.tryParse(current);
+    if (uri == null || uri.host.isEmpty) return;
+    _wafCheck?.cancel();
+    _wafCheck = null;
+    await _evaluateWaf(controller, current);
   }
 
   void _setStatus(String text) {
@@ -264,7 +467,11 @@ class WebVerifyHostState extends State<WebVerifyHost> {
 
   /// 验证完落在广告中间页时，点页面上的“继续/前往”把浏览器带到真正的播放器站点；
   /// 几次都带不过去就把当前地址交回站源，由模块自己找。
-  void _advance(InAppWebViewController controller, String current, String host) {
+  void _advance(
+    InAppWebViewController controller,
+    String current,
+    String host,
+  ) {
     _advanceAttempts++;
     if (_advanceAttempts > 4 || current == _advancedFrom) {
       _setStatus('已跳到 $host，正在返回播放…');
@@ -307,11 +514,16 @@ class WebVerifyHostState extends State<WebVerifyHost> {
     } catch (_) {}
   }
 
-  Future<void> _checkAdvanced(InAppWebViewController controller, String previous) async {
+  Future<void> _checkAdvanced(
+    InAppWebViewController controller,
+    String previous,
+  ) async {
     if (_job == null) return;
     String current = previous;
     try {
-      final value = await controller.evaluateJavascript(source: 'location.href');
+      final value = await controller.evaluateJavascript(
+        source: 'location.href',
+      );
       if (value is String && value.isNotEmpty) current = value;
     } catch (_) {}
     if (current != previous) {
@@ -355,7 +567,10 @@ class WebVerifyHostState extends State<WebVerifyHost> {
     }
   }
 
-  Future<void> _handleStop(InAppWebViewController controller, WebUri? url) async {
+  Future<void> _handleStop(
+    InAppWebViewController controller,
+    WebUri? url,
+  ) async {
     if (_job == null) return;
     final current = url?.toString() ?? '';
     if (current.isEmpty) return;
@@ -367,7 +582,8 @@ class WebVerifyHostState extends State<WebVerifyHost> {
       _complete(current);
       return;
     }
-    final challenge = WebVerify.isShortHost(uri.host) || await _challenging(controller);
+    final challenge =
+        WebVerify.isShortHost(uri.host) || await _challenging(controller);
     if (!challenge) {
       _advance(controller, current, uri.host);
       return;
@@ -379,9 +595,7 @@ class WebVerifyHostState extends State<WebVerifyHost> {
     }
     final waiting = await _waitingForHuman(controller);
     _setStatus(
-      waiting
-          ? '需要点一下页面里的验证框（点完会自动继续）'
-          : '正在自动验证（第 $_attempts 步）：${uri.host}',
+      waiting ? '需要点一下页面里的验证框（点完会自动继续）' : '正在自动验证（第 $_attempts 步）：${uri.host}',
     );
     _lastShort = current;
     await _submit(controller);
@@ -395,18 +609,25 @@ class WebVerifyHostState extends State<WebVerifyHost> {
   @override
   Widget build(BuildContext context) {
     final job = _job;
+    final waf = _wafJob != null;
     return Stack(
       alignment: Alignment.topLeft,
       children: [
         widget.child,
-        if (job != null && _address.isNotEmpty)
+        if ((waf && _wafUrl.isNotEmpty) || (job != null && _address.isNotEmpty))
           Positioned.fill(
             child: _VerifyPage(
-              url: _address,
-              status: _status,
-              onLoadStop: _handleStop,
-              onError: (description) => _complete('', '验证页面加载失败：$description'),
-              onCancel: _complete,
+              key: ValueKey(waf ? 'waf-$_wafRefreshToken' : 'resolve'),
+              url: waf ? _wafUrl : _address,
+              status: waf ? _wafStatus : _status,
+              userAgent: waf ? _wafUserAgent : null,
+              onRefresh: waf ? _refreshWaf : null,
+              onLoadStop: waf ? _handleWafStop : _handleStop,
+              onError: (description) => waf
+                  ? _failWaf('验证页面加载失败：$description')
+                  : _complete('', '验证页面加载失败：$description'),
+              onCancel: () =>
+                  waf ? _failWaf('已取消滑块验证') : _complete('', '已取消验证'),
             ),
           ),
       ],
@@ -417,8 +638,11 @@ class WebVerifyHostState extends State<WebVerifyHost> {
 /// 整屏验证页：不依赖应用内的 MaterialApp（它在根部件下面），所以自带方向与样式。
 class _VerifyPage extends StatelessWidget {
   const _VerifyPage({
+    super.key,
     required this.url,
     required this.status,
+    this.userAgent,
+    this.onRefresh,
     required this.onLoadStop,
     required this.onError,
     required this.onCancel,
@@ -426,9 +650,12 @@ class _VerifyPage extends StatelessWidget {
 
   final String url;
   final String status;
-  final void Function(InAppWebViewController controller, WebUri? url) onLoadStop;
+  final String? userAgent;
+  final VoidCallback? onRefresh;
+  final void Function(InAppWebViewController controller, WebUri? url)
+  onLoadStop;
   final void Function(String description) onError;
-  final void Function(String value, [String? message]) onCancel;
+  final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) => Directionality(
@@ -460,10 +687,32 @@ class _VerifyPage extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 8),
+                  if (onRefresh != null)
+                    GestureDetector(
+                      onTap: onRefresh,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF2E2E2E),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: const Text(
+                          '刷新',
+                          style: TextStyle(color: Colors.white, fontSize: 14),
+                        ),
+                      ),
+                    ),
+                  if (onRefresh != null) const SizedBox(width: 8),
                   GestureDetector(
-                    onTap: () => onCancel('', '已取消验证'),
+                    onTap: onCancel,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
                       decoration: BoxDecoration(
                         color: const Color(0xFF2E2E2E),
                         borderRadius: BorderRadius.circular(999),
@@ -487,6 +736,7 @@ class _VerifyPage extends StatelessWidget {
                   supportMultipleWindows: false,
                   useShouldOverrideUrlLoading: true,
                   userAgent:
+                      userAgent ??
                       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36',
                 ),
                 shouldOverrideUrlLoading: (controller, action) async =>
@@ -494,7 +744,8 @@ class _VerifyPage extends StatelessWidget {
                     ? NavigationActionPolicy.CANCEL
                     : NavigationActionPolicy.ALLOW,
                 onCreateWindow: (controller, action) async => false,
-                onLoadStop: (controller, address) => onLoadStop(controller, address),
+                onLoadStop: (controller, address) =>
+                    onLoadStop(controller, address),
                 onReceivedError: (controller, request, error) {
                   if (request.isForMainFrame != true) return;
                   final host = request.url.host;

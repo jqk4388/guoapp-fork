@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -165,6 +166,15 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
   var _captchaGeneration = 0;
   SliderCaptcha? _captcha;
   String? _error;
+  SourceAccount? _qr;
+  String _qrState = '';
+  String _qrMessage = '';
+  String? _qrError;
+  var _qrBusy = false;
+  var _qrPolling = false;
+  var _qrGeneration = 0;
+  var _qrInterval = 2;
+  Timer? _qrTimer;
 
   @override
   void initState() {
@@ -174,6 +184,8 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
 
   @override
   void dispose() {
+    ++_qrGeneration;
+    _qrTimer?.cancel();
     _clearFieldInputs();
     super.dispose();
   }
@@ -209,8 +221,92 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
       final config = await widget.repository.sourceAccount(widget.source);
       if (!mounted) return;
       setState(() => _installFields(config));
+      if (config.usesQrCode && !config.loggedIn) {
+        unawaited(_startQr());
+      }
     } catch (failure) {
       if (mounted) setState(() => _loadError = '$failure');
+    }
+  }
+
+  Future<void> _startQr() async {
+    final generation = ++_qrGeneration;
+    _qrTimer?.cancel();
+    _qrTimer = null;
+    setState(() {
+      _qr = null;
+      _qrState = '';
+      _qrMessage = '';
+      _qrError = null;
+      _qrBusy = true;
+      _qrPolling = false;
+    });
+    try {
+      final qr = await widget.repository.sourceAccountQrStart(widget.source);
+      if (!mounted || generation != _qrGeneration) return;
+      if (qr.loggedIn) {
+        Navigator.pop(context, qr);
+        return;
+      }
+      setState(() {
+        _qr = qr;
+        _qrState = qr.state.isEmpty ? 'waiting' : qr.state;
+        _qrMessage = qr.message;
+        _qrInterval = math.max(1, qr.interval);
+        _qrBusy = false;
+        if (qr.qrImageBytes == null && qr.qrImageUrl.isEmpty) {
+          _qrError = tr('二维码图片加载失败，请刷新重试');
+        }
+      });
+      if (!qr.qrTerminal) _scheduleQrPoll(generation);
+    } catch (failure) {
+      if (!mounted || generation != _qrGeneration) return;
+      setState(() {
+        _qrBusy = false;
+        _qrError = '$failure';
+      });
+    }
+  }
+
+  void _scheduleQrPoll(int generation, [int? seconds]) {
+    _qrTimer?.cancel();
+    _qrTimer = Timer(
+      Duration(seconds: math.max(1, seconds ?? _qrInterval)),
+      () => _pollQr(generation),
+    );
+  }
+
+  Future<void> _pollQr(int generation) async {
+    if (!mounted || generation != _qrGeneration || _qrPolling) return;
+    final qr = _qr;
+    if (qr == null) return;
+    _qrPolling = true;
+    try {
+      final next = await widget.repository.sourceAccountQrPoll(
+        widget.source,
+        sceneId: qr.sceneId,
+        pollToken: qr.pollToken,
+      );
+      if (!mounted || generation != _qrGeneration) return;
+      _qrPolling = false;
+      if (next.loggedIn) {
+        ++_qrGeneration;
+        _qrTimer?.cancel();
+        Navigator.pop(context, next);
+        return;
+      }
+      setState(() {
+        _qrState = next.state.isEmpty ? 'waiting' : next.state;
+        if (next.message.isNotEmpty) _qrMessage = next.message;
+        _qrInterval = math.max(1, next.interval);
+        _qrError = null;
+      });
+      if (!next.qrTerminal) _scheduleQrPoll(generation);
+    } catch (failure) {
+      if (!mounted || generation != _qrGeneration) return;
+      _qrPolling = false;
+      setState(() => _qrError = '$failure');
+      _scheduleQrPoll(generation, math.max(3, _qrInterval));
     }
   }
 
@@ -483,6 +579,114 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
     );
   }
 
+  Widget _qrPicture(SourceAccount qr) {
+    final bytes = qr.qrImageBytes;
+    if (bytes != null) {
+      return Image.memory(
+        bytes,
+        key: ValueKey('qr-${qr.sceneId}'),
+        width: 208,
+        height: 208,
+        filterQuality: FilterQuality.none,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => _qrPlaceholder(),
+      );
+    }
+    if (qr.qrImageUrl.isNotEmpty) {
+      return Image.network(
+        qr.qrImageUrl,
+        key: ValueKey(qr.qrImageUrl),
+        width: 208,
+        height: 208,
+        filterQuality: FilterQuality.none,
+        errorBuilder: (_, _, _) => _qrPlaceholder(),
+      );
+    }
+    return _qrPlaceholder();
+  }
+
+  Widget _qrPlaceholder() => const Center(
+    child: Icon(Icons.qr_code_2_rounded, size: 96, color: Colors.black26),
+  );
+
+  Widget _qrLogin(SourceAccount config) {
+    final colors = Theme.of(context).colorScheme;
+    final qr = _qr;
+    final error = _qrError;
+    final terminal =
+        _qrState == 'expired' ||
+        _qrState == 'denied' ||
+        _qrState == 'unbind' ||
+        _qrState == 'cancelled';
+    final statusColor = _qrState == 'scanned'
+        ? colors.primary
+        : terminal
+        ? colors.error
+        : colors.onSurfaceVariant;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 12,
+      children: [
+        Text(
+          config.hint.isNotEmpty ? config.hint : tr('使用微信扫一扫，扫描二维码登录'),
+          textAlign: TextAlign.center,
+          style: Theme.of(
+            context,
+          ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+        ),
+        if (_qrBusy)
+          const SizedBox(
+            height: 220,
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (qr != null) ...[
+          Center(
+            child: Container(
+              width: 220,
+              height: 220,
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: colors.outlineVariant),
+              ),
+              child: _qrPicture(qr),
+            ),
+          ),
+          if (_qrMessage.isNotEmpty)
+            Text(
+              _qrMessage,
+              textAlign: TextAlign.center,
+              style: Theme.of(
+                context,
+              ).textTheme.bodyMedium?.copyWith(color: statusColor),
+            ),
+          if (qr.verifyCode.isNotEmpty)
+            Text(
+              tr('验证码：{0}', [qr.verifyCode]),
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: colors.onSurfaceVariant,
+                letterSpacing: 0.6,
+              ),
+            ),
+          if (error != null)
+            Text(
+              error,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: colors.error),
+            ),
+        ] else if (error != null)
+          Text(
+            error,
+            textAlign: TextAlign.center,
+            style: TextStyle(color: colors.error),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final config = _config;
@@ -495,6 +699,8 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
               ? _loadingBody()
               : _verifying
               ? _verification()
+              : config.usesQrCode
+              ? _qrLogin(config)
               : _form(config),
         ),
       ),
@@ -530,6 +736,14 @@ class _SourceLoginDialogState extends State<_SourceLoginDialog> {
                   ? null
                   : () => _reloadCaptcha(clearError: true),
               child: Text(tr('换一张')),
+            ),
+          )
+        else if (config != null && config.usesQrCode)
+          FocusRing(
+            radius: 20,
+            child: FilledButton(
+              onPressed: _qrBusy ? null : _startQr,
+              child: Text(tr('刷新二维码')),
             ),
           )
         else if (config != null)

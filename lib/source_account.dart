@@ -72,6 +72,16 @@ class SourceAccount {
     this.captcha = '',
     this.guest = false,
     this.fields = const [],
+    this.loginMode = 'form',
+    this.qrImage = '',
+    this.qrImageUrl = '',
+    this.sceneId = '',
+    this.pollToken = '',
+    this.verifyCode = '',
+    this.state = '',
+    this.message = '',
+    this.expiresIn = 0,
+    this.interval = 2,
   });
 
   factory SourceAccount.fromJson(Map<String, dynamic> json) {
@@ -95,6 +105,16 @@ class SourceAccount {
       captcha: (json['captcha'] as String? ?? '').trim().toLowerCase(),
       guest: json['guest'] == true,
       fields: List.unmodifiable(parsedFields),
+      loginMode: (json['loginMode'] as String? ?? 'form').trim().toLowerCase(),
+      qrImage: (json['qrImage'] as String? ?? '').trim(),
+      qrImageUrl: (json['qrImageUrl'] as String? ?? '').trim(),
+      sceneId: (json['sceneId'] as String? ?? '').trim(),
+      pollToken: (json['pollToken'] as String? ?? '').trim(),
+      verifyCode: (json['verifyCode'] as String? ?? '').trim(),
+      state: (json['state'] as String? ?? '').trim().toLowerCase(),
+      message: (json['message'] as String? ?? '').trim(),
+      expiresIn: _accountInt(json['expiresIn']),
+      interval: _accountInt(json['interval'], fallback: 2),
     );
   }
 
@@ -105,11 +125,49 @@ class SourceAccount {
   final String captcha;
   final bool guest;
   final List<SourceAccountField> fields;
+  final String loginMode;
+  final String qrImage;
+  final String qrImageUrl;
+  final String sceneId;
+  final String pollToken;
+  final String verifyCode;
+  final String state;
+  final String message;
+  final int expiresIn;
+  final int interval;
 
   List<SourceAccountField> get effectiveFields =>
       fields.isEmpty ? SourceAccountField.defaults() : fields;
 
   bool get usesSliderCaptcha => captcha == 'slider';
+
+  bool get usesQrCode => loginMode == 'qrcode';
+
+  bool get qrTerminal =>
+      state == 'expired' ||
+      state == 'denied' ||
+      state == 'unbind' ||
+      state == 'cancelled';
+
+  Uint8List? get qrImageBytes {
+    final raw = qrImage;
+    if (!raw.startsWith('data:image/')) return null;
+    try {
+      return UriData.parse(raw).contentAsBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+int _accountInt(Object? value, {int fallback = 0}) {
+  if (value is int) return value < 0 ? fallback : value;
+  if (value is num) return value < 0 ? fallback : value.toInt();
+  if (value is String) {
+    final parsed = int.tryParse(value.trim());
+    if (parsed != null && parsed >= 0) return parsed;
+  }
+  return fallback;
 }
 
 class SliderCaptcha {

@@ -158,6 +158,46 @@ class AppFailure implements Exception {
   String toString() => message;
 }
 
+typedef InteractiveWafVerifier =
+    Future<Map<String, String>> Function({
+      required String url,
+      required String userAgent,
+    });
+
+InteractiveWafVerifier? interactiveWafVerifier;
+
+class InteractiveWafChallenge {
+  const InteractiveWafChallenge({required this.url, required this.userAgent});
+
+  static const marker = 'XINPIANCHANG_WAF_REQUIRED:';
+
+  final String url;
+  final String userAgent;
+
+  static InteractiveWafChallenge? tryParse(AppFailure failure) {
+    if (!failure.message.startsWith(marker)) return null;
+    try {
+      final payload = jsonDecode(failure.message.substring(marker.length));
+      if (payload is! Map) return null;
+      final url = Uri.tryParse('${payload['url'] ?? ''}');
+      if (url == null ||
+          url.scheme != 'https' ||
+          url.host != 'www.xinpianchang.com' ||
+          !RegExp(r'^/a\d+/?$').hasMatch(url.path)) {
+        return null;
+      }
+      final userAgent = payload['userAgent'];
+      if (userAgent is! String || userAgent.trim().isEmpty) return null;
+      return InteractiveWafChallenge(
+        url: url.toString(),
+        userAgent: userAgent.trim(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 class CoverAsset {
   const CoverAsset.file(this.path) : bytes = null;
   const CoverAsset.memory(this.bytes) : path = null;
@@ -190,6 +230,7 @@ abstract class AppRepository {
       listener();
     }
   }
+
   Future<void> cancelPreload() async {}
   Future<PlaybackPlan?> preload(
     Drama drama,
@@ -333,6 +374,13 @@ abstract class AppRepository {
     String source,
     Map<String, Object?> payload,
   ) async => throw AppFailure(tr('当前版本不支持登录此站源'));
+  Future<SourceAccount> sourceAccountQrStart(String source) async =>
+      throw AppFailure(tr('当前版本不支持扫码登录此站源'));
+  Future<SourceAccount> sourceAccountQrPoll(
+    String source, {
+    String sceneId = '',
+    String pollToken = '',
+  }) async => throw AppFailure(tr('当前版本不支持扫码登录此站源'));
   Future<SourceAccount> sourceAccountLogout(String source) async =>
       const SourceAccount();
   Future<String> installId() async => '';
@@ -521,7 +569,11 @@ class NativeRepository extends AppRepository {
   @override
   Future<void> castReleaseDecodedExport(String token) async {
     if (token.isEmpty) return;
-    await _call({'action': 'cast', 'command': 'releaseDecoded', 'token': token});
+    await _call({
+      'action': 'cast',
+      'command': 'releaseDecoded',
+      'token': token,
+    });
   }
 
   @override
@@ -834,6 +886,35 @@ class NativeRepository extends AppRepository {
         'source': source,
         'command': 'login',
         'account': payload,
+      }),
+    );
+  }
+
+  @override
+  Future<SourceAccount> sourceAccountQrStart(String source) async {
+    _sourceAccountPermission();
+    return SourceAccount.fromJson(
+      await _call({
+        'action': 'sourceAccount',
+        'source': source,
+        'command': 'qr_start',
+      }),
+    );
+  }
+
+  @override
+  Future<SourceAccount> sourceAccountQrPoll(
+    String source, {
+    String sceneId = '',
+    String pollToken = '',
+  }) async {
+    _sourceAccountPermission();
+    return SourceAccount.fromJson(
+      await _call({
+        'action': 'sourceAccount',
+        'source': source,
+        'command': 'qr_poll',
+        'account': {'sceneId': sceneId, 'pollToken': pollToken},
       }),
     );
   }
@@ -1402,9 +1483,44 @@ class NativeRepository extends AppRepository {
   }
 
   @override
-  Future<DramaDetail> detail(Drama drama) async => DramaDetail.fromJson(
-    await _call({'action': 'detail', 'drama': drama.toJson()}),
-  );
+  Future<DramaDetail> detail(Drama drama) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        return DramaDetail.fromJson(
+          await _call({'action': 'detail', 'drama': drama.toJson()}),
+        );
+      } on AppFailure catch (failure) {
+        final challenge = InteractiveWafChallenge.tryParse(failure);
+        if (challenge == null) rethrow;
+        final verify = interactiveWafVerifier;
+        if (verify == null) {
+          throw AppFailure(tr('需要完成滑块验证才能加载作品详情'));
+        }
+        final Map<String, String> cookies;
+        try {
+          cookies = await verify(
+            url: challenge.url,
+            userAgent: challenge.userAgent,
+          );
+        } on AppFailure catch (failure) {
+          if (failure.message == '已取消滑块验证') {
+            throw AppFailure(tr('已取消滑块验证，可重新进入详情重试'));
+          }
+          rethrow;
+        }
+        if (cookies.isEmpty) {
+          throw AppFailure(tr('安全验证未返回有效凭据，请重试'));
+        }
+        await _call({
+          'action': 'sourceAccount',
+          'source': drama.source,
+          'command': 'import_waf_cookies',
+          'account': {'url': challenge.url, 'cookies': cookies},
+        });
+      }
+    }
+    throw AppFailure(tr('安全验证已完成，但作品详情仍未解锁，请稍后重试'));
+  }
 
   @override
   Future<List<DramaSeason>> seasons(Drama drama) async {

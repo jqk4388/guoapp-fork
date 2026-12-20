@@ -129,4 +129,68 @@ void main() {
     expect(SourceAccount.fromJson({'guest': true}).guest, isTrue);
     expect(const SourceAccount().guest, isFalse);
   });
+
+  test('parses QR login configuration and session state', () {
+    final account = SourceAccount.fromJson({
+      'loggedIn': false,
+      'loginMode': 'QRCode',
+      'hint': '使用微信扫一扫',
+      'qrImage': 'data:image/png;base64,iVBORw0KGgo=',
+      'qrImageUrl': 'https://example.com/qr.png',
+      'sceneId': 'scene-1',
+      'pollToken': 'poll-secret',
+      'verifyCode': 'ABCD',
+      'state': 'WAITING',
+      'message': '请使用微信扫一扫登录',
+      'expiresIn': '300',
+      'interval': 2.0,
+    });
+    expect(account.usesQrCode, isTrue);
+    expect(account.usesSliderCaptcha, isFalse);
+    expect(account.sceneId, 'scene-1');
+    expect(account.pollToken, 'poll-secret');
+    expect(account.verifyCode, 'ABCD');
+    expect(account.state, 'waiting');
+    expect(account.expiresIn, 300);
+    expect(account.interval, 2);
+    expect(account.qrTerminal, isFalse);
+    expect(account.qrImageBytes, isNotNull);
+    expect(account.qrImageBytes, isNotEmpty);
+
+    final scanned = SourceAccount.fromJson({
+      'loginMode': 'qrcode',
+      'state': 'scanned',
+    });
+    expect(scanned.qrTerminal, isFalse);
+    expect(scanned.qrImageBytes, isNull);
+    expect(scanned.interval, 2);
+  });
+
+  test('recognizes terminal QR states and rejects malformed image data', () {
+    for (final state in ['expired', 'denied', 'unbind', 'cancelled']) {
+      expect(
+        SourceAccount.fromJson({
+          'loginMode': 'qrcode',
+          'state': state,
+        }).qrTerminal,
+        isTrue,
+      );
+    }
+    expect(
+      SourceAccount.fromJson({
+        'loginMode': 'qrcode',
+        'state': 'confirmed',
+      }).qrTerminal,
+      isFalse,
+    );
+    final malformed = SourceAccount.fromJson({
+      'loginMode': 'qrcode',
+      'qrImage': 'data:image/png;base64,%%%',
+      'expiresIn': -10,
+      'interval': 'bad',
+    });
+    expect(malformed.qrImageBytes, isNull);
+    expect(malformed.expiresIn, 0);
+    expect(malformed.interval, 2);
+  });
 }
