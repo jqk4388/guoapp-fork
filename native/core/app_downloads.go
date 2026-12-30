@@ -30,24 +30,25 @@ type nativeDownloadEpisode struct {
 }
 
 type nativeDownloadJob struct {
-	ID            string       `json:"id"`
-	Drama         LibraryDrama `json:"drama"`
-	Chapter       Chapter      `json:"chapter"`
-	Index         int          `json:"index"`
-	Quality       int          `json:"quality"`
-	ActualQuality int          `json:"actualQuality"`
-	State         string       `json:"state"`
-	Archived      bool         `json:"archived,omitempty"`
-	Folder        string       `json:"folder,omitempty"`
-	Bytes         int64        `json:"bytes"`
-	Total         int64        `json:"total"`
-	Progress      float64      `json:"progress"`
-	Error         string       `json:"error,omitempty"`
-	Created       int64        `json:"created"`
-	Revision      int64        `json:"revision,omitempty"`
-	DurationMS    int64        `json:"durationMs,omitempty"`
-	DanmakuCached bool         `json:"danmakuCached,omitempty"`
-	DanmakuCount  int          `json:"danmakuCount,omitempty"`
+	ID            string                   `json:"id"`
+	Drama         LibraryDrama             `json:"drama"`
+	Chapter       Chapter                  `json:"chapter"`
+	Index         int                      `json:"index"`
+	Quality       int                      `json:"quality"`
+	ActualQuality int                      `json:"actualQuality"`
+	State         string                   `json:"state"`
+	Archived      bool                     `json:"archived,omitempty"`
+	Folder        string                   `json:"folder,omitempty"`
+	Bytes         int64                    `json:"bytes"`
+	Total         int64                    `json:"total"`
+	Progress      float64                  `json:"progress"`
+	Error         string                   `json:"error,omitempty"`
+	Created       int64                    `json:"created"`
+	Revision      int64                    `json:"revision,omitempty"`
+	DurationMS    int64                    `json:"durationMs,omitempty"`
+	DanmakuCached bool                     `json:"danmakuCached,omitempty"`
+	DanmakuCount  int                      `json:"danmakuCount,omitempty"`
+	Subtitles     []nativeDownloadSubtitle `json:"subtitles,omitempty"`
 }
 
 type nativeDownloadRecord struct {
@@ -137,9 +138,10 @@ func decodeNativeDownloadIndex(data []byte) ([]*nativeDownloadRecord, error) {
 }
 
 type nativeDownloadResult struct {
-	file    string
-	key     string
-	quality int
+	file      string
+	key       string
+	quality   int
+	subtitles []nativeDownloadSubtitle
 }
 
 type providerRegistryStamp struct {
@@ -665,6 +667,7 @@ func (manager *nativeDownloads) run(ctx context.Context, job nativeDownloadJob) 
 	case err == nil:
 		record.State, record.Progress = "converting", 1
 		record.File, record.Key, record.ActualQuality = result.file, result.key, result.quality
+		record.Subtitles = result.subtitles
 		record.Revision++
 		record.Error = ""
 	case record.State == "downloading":
@@ -704,6 +707,7 @@ func (manager *nativeDownloads) transfer(ctx context.Context, job nativeDownload
 			result, err = manager.transferMedia(ctx, job, option, "")
 		}
 		if err == nil {
+			result.subtitles = manager.downloadSubtitles(ctx, job, media)
 			return result, nil
 		}
 	}
@@ -753,8 +757,32 @@ func (manager *nativeDownloads) localPlan(drama string, index int) (nativePlan, 
 		_ = manager.saveLocked()
 		return nativePlan{}, true, errNativeLocalFile
 	}
+	subtitles := make([]nativeSubtitle, 0, len(record.Subtitles))
+	folder := filepath.Dir(path)
+	for _, item := range record.Subtitles {
+		if item.File == "" {
+			continue
+		}
+		subtitlePath := filepath.Join(folder, filepath.Base(item.File))
+		info, err := os.Stat(subtitlePath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		mimeType := item.MIMEType
+		if mimeType == "" {
+			mimeType = nativeSubtitleMIME(filepath.Ext(item.File))
+		}
+		subtitles = append(subtitles, nativeSubtitle{
+			URL:      nativeLocalFileURL(subtitlePath),
+			Label:    item.Label,
+			Language: item.Language,
+			MIMEType: mimeType,
+			Default:  item.Default,
+			Forced:   item.Forced,
+		})
+	}
 	return nativePlan{URL: path, Key: record.Key, Local: true, Quality: record.ActualQuality,
-		Qualities: []int{}, Headers: map[string]string{}, RouteCount: 1}, true, nil
+		Qualities: []int{}, Headers: map[string]string{}, RouteCount: 1, Subtitles: subtitles}, true, nil
 }
 
 func nativeDownloadError(status int) error {

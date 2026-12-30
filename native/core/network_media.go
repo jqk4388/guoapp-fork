@@ -12,14 +12,22 @@ import (
 )
 
 func mediaRequestHeaders(request *http.Request, referer string) {
-	request.Header.Set("User-Agent", UserAgent)
-	request.Header.Set("Referer", referer)
-	request.Header.Set("Accept", "*/*")
-	request.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-	request.Header.Set("Sec-Fetch-Mode", "cors")
-	request.Header.Set("Sec-Fetch-Dest", "empty")
+	setHeaderDefault(request, "User-Agent", UserAgent)
+	if referer != "" {
+		setHeaderDefault(request, "Referer", referer)
+	}
+	setHeaderDefault(request, "Accept", "*/*")
+	setHeaderDefault(request, "Accept-Language", "zh-CN,zh;q=0.9")
+	setHeaderDefault(request, "Sec-Fetch-Mode", "cors")
+	setHeaderDefault(request, "Sec-Fetch-Dest", "empty")
 	if origin, err := url.Parse(referer); err == nil && origin.Host != "" {
-		request.Header.Set("Origin", origin.Scheme+"://"+origin.Host)
+		setHeaderDefault(request, "Origin", origin.Scheme+"://"+origin.Host)
+	}
+}
+
+func setHeaderDefault(request *http.Request, name, value string) {
+	if request.Header.Get(name) == "" {
+		request.Header.Set(name, value)
 	}
 }
 

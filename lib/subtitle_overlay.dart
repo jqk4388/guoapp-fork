@@ -91,7 +91,9 @@ List<SubtitleCue> parseSubtitleCues(String body) {
 
 Future<String> fetchSubtitleBody(PlaybackSubtitle subtitle) async {
   final uri = Uri.tryParse(subtitle.effectiveUrl);
-  if (uri == null || uri.host.isEmpty) return '';
+  if (uri == null) return '';
+  if (uri.scheme == 'file') return _readLocalSubtitle(uri);
+  if (uri.host.isEmpty) return '';
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
     final request = await client.getUrl(uri);
@@ -112,6 +114,18 @@ Future<String> fetchSubtitleBody(PlaybackSubtitle subtitle) async {
     return '';
   } finally {
     client.close(force: true);
+  }
+}
+
+Future<String> _readLocalSubtitle(Uri uri) async {
+  try {
+    final file = File.fromUri(uri);
+    if (!await file.exists()) return '';
+    if (await file.length() > 8 << 20) return '';
+    final bytes = await file.readAsBytes();
+    return const Utf8Decoder(allowMalformed: true).convert(bytes);
+  } catch (_) {
+    return '';
   }
 }
 

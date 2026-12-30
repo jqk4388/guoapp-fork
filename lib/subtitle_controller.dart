@@ -59,8 +59,12 @@ class SubtitleChoice {
     final label = track.title;
     if (label != null && label.isNotEmpty) {
       // ExoPlayer 会把字幕 URI 作为 label 上报用于匹配，UI 上还原成文件名。
-      if (!label.startsWith('http')) return label;
-      final segments = Uri.tryParse(label)?.pathSegments;
+      final parsed = Uri.tryParse(label);
+      final scheme = parsed?.scheme ?? '';
+      if (scheme != 'http' && scheme != 'https' && scheme != 'file') {
+        return label;
+      }
+      final segments = parsed?.pathSegments;
       final name = segments != null && segments.isNotEmpty
           ? segments.last
           : null;

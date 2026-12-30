@@ -149,6 +149,12 @@ func (manager *nativeDownloads) removeFiles(record nativeDownloadRecord) error {
 	if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	for _, subtitle := range record.Subtitles {
+		if subtitle.File == "" {
+			continue
+		}
+		_ = os.Remove(filepath.Join(filepath.Dir(file), filepath.Base(subtitle.File)))
+	}
 	_ = os.Remove(filepath.Dir(file))
 	return nil
 }
@@ -246,6 +252,7 @@ func (manager *nativeDownloads) finishConversion(id, result string, durationMS i
 		record.State, record.Error = "failed", "无法保存视频文件，点击重试"
 		return manager.saveLocked()
 	}
+	manager.moveSubtitlesLocked(record, directory, target)
 	previous := *record
 	record.State, record.Error = "completed", ""
 	record.File, record.Key = "", ""
