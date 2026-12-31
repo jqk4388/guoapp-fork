@@ -1118,7 +1118,7 @@ private class ExoPlayerInstance(
                 cue.text?.toString()?.trim()?.takeIf { value -> value.isNotEmpty() }
             }
             .joinToString("\n")
-        emit(id, mapOf("type" to "cues", "text" to text))
+        emit(id, hashMapOf<String, Any?>("type" to "cues", "text" to text))
     }
 
     override fun onTracksChanged(tracks: Tracks) {
