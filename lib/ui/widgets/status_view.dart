@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app_language.dart';
+import '../theme/app_theme.dart';
 import 'focus_ring.dart';
 import 'motion/motion_widgets.dart';
 
@@ -8,6 +9,7 @@ class StatusView extends StatelessWidget {
   const StatusView({
     super.key,
     required this.title,
+    this.titleWidget,
     this.message,
     this.icon = Icons.movie_filter_outlined,
     this.action,
@@ -17,6 +19,7 @@ class StatusView extends StatelessWidget {
 
   StatusView.loading({super.key, String? title})
     : title = title ?? tr('正在加载'),
+      titleWidget = null,
       message = null,
       icon = null,
       action = null,
@@ -25,6 +28,7 @@ class StatusView extends StatelessWidget {
       loading = true;
 
   final String title;
+  final Widget? titleWidget;
   final String? message;
   final IconData? icon;
   final String? action;
@@ -35,6 +39,10 @@ class StatusView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final titleStyle = theme.textTheme.titleLarge?.copyWith(
+      fontSize: 19,
+      fontWeight: FontWeight.w700,
+    );
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(28),
@@ -45,19 +53,30 @@ class StatusView extends StatelessWidget {
               scale: true,
               child: loading
                   ? const CircularProgressIndicator(key: ValueKey(true))
-                  : Icon(
-                      icon,
+                  : Container(
                       key: const ValueKey(false),
-                      size: 56,
-                      color: theme.colorScheme.primary,
+                      width: 80,
+                      height: 80,
+                      decoration: ShapeDecoration(
+                        color: theme.colorScheme.surfaceContainer,
+                        shape: smoothShape(26),
+                      ),
+                      child: Icon(
+                        icon,
+                        size: 38,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
             ),
             const SizedBox(height: 20),
-            Text(
-              title,
-              textAlign: TextAlign.center,
-              style: theme.textTheme.titleMedium,
-            ),
+            if (titleWidget case final widget?)
+              DefaultTextStyle.merge(
+                textAlign: TextAlign.center,
+                style: titleStyle,
+                child: widget,
+              )
+            else
+              Text(title, textAlign: TextAlign.center, style: titleStyle),
             if (message case final message?) ...[
               const SizedBox(height: 8),
               Text(
@@ -71,8 +90,7 @@ class StatusView extends StatelessWidget {
             if (action case final action?) ...[
               const SizedBox(height: 24),
               FocusRing(
-                radius: 999,
-                child: FilledButton.tonal(
+                child: FilledButton(
                   autofocus: autofocus,
                   onPressed: onAction,
                   child: Text(action),

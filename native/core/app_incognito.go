@@ -36,9 +36,17 @@ func (d *Downloader) setIncognitoMode(mode string) string {
 	if d == nil || !validIncognitoMode(mode) {
 		return "off"
 	}
+	if d.incognito.Load() == mode {
+		return mode
+	}
+	if log := d.diagnostics; log != nil {
+		log.mu.Lock()
+		defer log.mu.Unlock()
+	}
 	previous := d.incognitoMode()
-	if previous != mode {
-		d.incognito.Store(mode)
+	d.incognito.Store(mode)
+	if previous != mode && d.diagnostics != nil {
+		d.diagnostics.privacyEpoch = diagnosticEpoch.Add(1)
 	}
 	return previous
 }
@@ -85,6 +93,9 @@ func (engine *nativeEngine) syncIncognito(mode string, clear bool) {
 		return
 	}
 	previous := engine.downloader.setIncognitoMode(mode)
+	if engine.videoCache != nil && (clear || previous != mode) {
+		engine.videoCache.invalidate()
+	}
 	if clear || (previous != "off" && previous != mode) {
 		engine.clearIncognitoMemory()
 	}
@@ -96,6 +107,8 @@ func (engine *nativeEngine) clearIncognitoMemory() {
 		for key := range engine.catalogs {
 			if engine.incognitoSources[nativeBaseSource(key)] {
 				delete(engine.catalogs, key)
+				delete(engine.catalogIndex, key)
+				delete(engine.sharedCatalogs, key)
 			}
 		}
 		for key := range engine.catalogStates {
@@ -111,11 +124,18 @@ func (engine *nativeEngine) clearIncognitoMemory() {
 		for source := range engine.incognitoSources {
 			delete(engine.categoryOptions, source)
 			delete(engine.categoryVersions, source)
-			delete(engine.providerStates, source)
+		}
+		for key := range engine.providerStates {
+			if engine.incognitoSources[nativeBaseSource(key)] {
+				delete(engine.providerStates, key)
+			}
 		}
 		clear(engine.incognitoSources)
 	}
 	engine.mu.Unlock()
+	engine.searchCacheMu.Lock()
+	clear(engine.searchCache)
+	engine.searchCacheMu.Unlock()
 	if engine.covers != nil {
 		engine.covers.clearMemory()
 	}

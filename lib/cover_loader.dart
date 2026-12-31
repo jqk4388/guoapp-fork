@@ -21,12 +21,12 @@ class CoverRequest {
 
   void _run() {
     CoverLoader._running++;
-    _start()
-        .then(_result.complete, onError: _result.completeError)
-        .whenComplete(() {
-          CoverLoader._running--;
-          CoverLoader._drain();
-        });
+    Future<CoverAsset>.sync(
+      _start,
+    ).then(_result.complete, onError: _result.completeError).whenComplete(() {
+      CoverLoader._running--;
+      CoverLoader._drain();
+    });
   }
 }
 
@@ -35,23 +35,38 @@ abstract final class CoverLoader {
   static const _delay = Duration(milliseconds: 150);
   static final _waiting = <CoverRequest>[];
   static var _running = 0;
+  static var _recent = 0;
+  static Timer? _recentTimer;
 
   static Future<CoverAsset>? cached(AppRepository repository, Drama drama) =>
       repository.coverCached(drama) ? repository.cover(drama) : null;
 
   static CoverRequest request(AppRepository repository, Drama drama) {
     final request = CoverRequest._(() => repository.cover(drama));
-    request._delay = Timer(_delay, () {
-      if (request._cancelled) return;
+    final idle = _recent == 0;
+    _recent++;
+    (_recentTimer ??= Timer(const Duration(milliseconds: 200), () {
+      _recent = 0;
+      _recentTimer = null;
+    }));
+    if (idle) {
       _waiting.add(request);
       _drain();
-    });
+    } else {
+      request._delay = Timer(_delay, () {
+        if (request._cancelled) return;
+        _waiting.add(request);
+        _drain();
+      });
+    }
     return request;
   }
 
   static void _drain() {
     while (_running < _limit && _waiting.isNotEmpty) {
-      _waiting.removeLast()._run();
+      final next = _waiting.removeLast();
+      if (next._cancelled) continue;
+      next._run();
     }
   }
 }

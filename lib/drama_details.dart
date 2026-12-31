@@ -6,8 +6,10 @@ import 'core_bridge.dart';
 import 'follow_state.dart';
 import 'local_store.dart';
 import 'models.dart';
+import 'native_messages.dart';
 
-const episodeGroupSize = 30;
+const phoneEpisodeGroupSize = 30;
+const wideEpisodeGroupSize = 50;
 
 class DramaDetails extends ChangeNotifier {
   DramaDetails(this.repository, this.store, Drama drama)
@@ -28,13 +30,14 @@ class DramaDetails extends ChangeNotifier {
   bool _loading = false;
   bool _seasonsLoaded = false;
   int _group = 0;
+  int _groupSize = phoneEpisodeGroupSize;
   int _generation = 0;
   bool _disposed = false;
 
   Drama get drama => _drama;
   List<Episode> get episodes => _episodes;
   List<DramaSeason> get seasons => _seasons;
-  String get warning => _warning;
+  String get warning => localizeNativeMessage(_warning);
   String? get error => _error;
   String get errorCode => _errorCode;
   bool get loading => _loading;
@@ -48,17 +51,30 @@ class DramaDetails extends ChangeNotifier {
     return index < 0 ? null : index;
   }
 
-  int get groupCount => (_episodes.length / episodeGroupSize).ceil();
+  int get groupSize => _groupSize;
+  int get groupCount => (_episodes.length / _groupSize).ceil();
   int get group => _group;
   List<Episode> get groupEpisodes => episodesIn(_group);
 
   List<Episode> episodesIn(int group) =>
-      _episodes.skip(group * episodeGroupSize).take(episodeGroupSize).toList();
+      _episodes.skip(group * _groupSize).take(_groupSize).toList();
 
   String groupLabel(int group) {
-    final start = group * episodeGroupSize;
-    final end = (start + episodeGroupSize).clamp(0, _episodes.length) - 1;
+    final start = group * _groupSize;
+    final end = (start + _groupSize).clamp(0, _episodes.length) - 1;
     return '${_episodes[start].number}-${_episodes[end].number}';
+  }
+
+  void setGroupSize(int size) {
+    assert(size > 0);
+    if (size == _groupSize) return;
+    final resume = resumeIndex;
+    final anchor = resume ~/ _groupSize == _group
+        ? resume
+        : _group * _groupSize;
+    _groupSize = size;
+    _group = anchor ~/ size;
+    _notify();
   }
 
   void selectGroup(int group) {
@@ -84,7 +100,7 @@ class DramaDetails extends ChangeNotifier {
       _drama = repository.catalogUpdates.current(_drama).merge(detail.drama);
       _episodes = detail.episodes;
       _warning = detail.warning;
-      _group = groupCount == 0 ? 0 : resumeIndex ~/ episodeGroupSize;
+      _group = groupCount == 0 ? 0 : resumeIndex ~/ _groupSize;
       _loading = false;
       _notify();
       repository.catalogUpdates.publish(_drama, retryCover: true);

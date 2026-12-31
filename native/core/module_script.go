@@ -106,9 +106,10 @@ type jsTextResponse struct {
 }
 
 type jsPlaylistRequest struct {
-	URL         string         `json:"url"`
-	Referer     string         `json:"referer"`
-	Credentials *jsCredentials `json:"credentials"`
+	MediaTransform MediaTransform `json:"mediaTransform"`
+	URL            string         `json:"url"`
+	Referer        string         `json:"referer"`
+	Credentials    *jsCredentials `json:"credentials"`
 }
 
 type jsPlaylist struct {
@@ -164,19 +165,22 @@ type jsSubtitle struct {
 }
 
 type jsMedia struct {
-	Credentials *jsCredentials `json:"credentials"`
-	URL         string         `json:"url"`
-	Referer     string         `json:"referer"`
-	Playlist    string         `json:"playlist"`
-	HLSKey      []byte         `json:"hlsKey"`
-	CENCKey     []byte         `json:"cencKey"`
-	PESKey      []byte         `json:"pesKey"`
-	DRM         *jsDRM         `json:"drm"`
-	Subtitles   []jsSubtitle   `json:"subtitles"`
-	Quality     int            `json:"quality"`
-	Qualities   []int          `json:"qualities"`
-	DurationMS  int64          `json:"durationMs"`
-	Variants    []jsMedia      `json:"variants"`
+	MediaTransform MediaTransform `json:"mediaTransform"`
+	Credentials    *jsCredentials `json:"credentials"`
+	URL            string         `json:"url"`
+	Referer        string         `json:"referer"`
+	Playlist       string         `json:"playlist"`
+	HLSKey         []byte         `json:"hlsKey"`
+	CENCKey        []byte         `json:"cencKey"`
+	PESKey         []byte         `json:"pesKey"`
+	DRM            *jsDRM         `json:"drm"`
+	Subtitles      []jsSubtitle   `json:"subtitles"`
+	Quality        int            `json:"quality"`
+	Qualities      []int          `json:"qualities"`
+	FileHash       string         `json:"fileHash,omitempty"`
+	FileSize       int64          `json:"fileSize,omitempty"`
+	DurationMS     int64          `json:"durationMs"`
+	Variants       []jsMedia      `json:"variants"`
 }
 
 func (drm *jsDRM) providerDRM() (*MediaDRM, error) {
@@ -269,8 +273,9 @@ func normalizeQualities(values []int) []int {
 }
 
 func (media jsMedia) providerMedia() ProviderMedia {
-	converted := ProviderMedia{URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
+	converted := ProviderMedia{MediaTransform: media.MediaTransform, URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
 		Qualities: normalizeQualities(media.Qualities),
+		FileHash: media.FileHash, FileSize: media.FileSize,
 		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, Duration: time.Duration(media.DurationMS) * time.Millisecond}
 	if drm, err := media.DRM.providerDRM(); err == nil {
 		converted.DRM = drm
@@ -292,8 +297,9 @@ func (media jsMedia) providerMedia() ProviderMedia {
 }
 
 func moduleMedia(media ProviderMedia) jsMedia {
-	converted := jsMedia{URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
+	converted := jsMedia{MediaTransform: media.MediaTransform, URL: media.URL, Referer: media.Referer, Playlist: media.Playlist, Quality: media.Quality,
 		Qualities: normalizeQualities(media.Qualities),
+		FileHash: media.FileHash, FileSize: media.FileSize,
 		HLSKey: media.HLSKey, CENCKey: media.CENCKey, PESKey: media.PESKey, DurationMS: media.Duration.Milliseconds(),
 		DRM: moduleDRM(media.DRM), Subtitles: moduleSubtitles(media.Subtitles)}
 	if credentials := media.Credentials; credentials != nil {
@@ -367,13 +373,22 @@ func (p *jsProvider) CatalogPage(ctx context.Context, page int, category string)
 }
 
 func (p *jsProvider) Search(ctx context.Context, page int, query string) ([]Drama, bool, error) {
-	items, more, _, err := p.SearchWithWarning(ctx, page, query)
+	items, more, _, err := p.SearchInCategory(ctx, page, query, "")
 	return items, more, err
 }
 
 func (p *jsProvider) SearchWithWarning(ctx context.Context, page int, query string) ([]Drama, bool, string, error) {
+	return p.SearchInCategory(ctx, page, query, "")
+}
+
+func (p *jsProvider) SearchInCategory(ctx context.Context, page int, query, category string) ([]Drama, bool, string, error) {
 	var result jsDramaPage
-	err := p.call(ctx, "search", &result, page, query)
+	var err error
+	if category == "" {
+		err = p.call(ctx, "search", &result, page, query)
+	} else {
+		err = p.call(ctx, "search", &result, page, query, category)
+	}
 	return result.Items, result.HasMore, result.Warning, err
 }
 
@@ -396,7 +411,11 @@ func (p *jsProvider) ResolveMedia(ctx context.Context, task Task) (ProviderMedia
 	if err := media.validate(); err != nil {
 		return ProviderMedia{}, err
 	}
-	return media.providerMedia(), nil
+	result := media.providerMedia()
+	if err := result.validateTransforms(); err != nil {
+		return ProviderMedia{}, err
+	}
+	return result, nil
 }
 
 func (media jsMedia) validate() error {
@@ -419,7 +438,7 @@ func (media jsMedia) validate() error {
 }
 
 func (p *jsProvider) call(ctx context.Context, function string, result any, arguments ...any) error {
-	ctx, cancel := context.WithTimeout(withProxySource(ctx, p.module.manifest.ID), moduleCallTimeout)
+	ctx, cancel := context.WithTimeout(p.module.requestContext(ctx), moduleCallTimeout)
 	defer cancel()
 	encoded, err := json.Marshal(arguments)
 	if err != nil {
@@ -494,14 +513,18 @@ func (p *jsProvider) acquire(ctx context.Context) (*jsInstance, error) {
 }
 
 func (p *jsProvider) newInstance() (*jsInstance, error) {
+	program, err := p.module.compiledProgram()
+	if err != nil {
+		return nil, err
+	}
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
-	instance := &jsInstance{vm: vm, ctx: context.Background()}
+	instance := &jsInstance{vm: vm, ctx: p.module.requestContext(context.Background())}
 	module, exports := vm.NewObject(), vm.NewObject()
 	if err := module.Set("exports", exports); err != nil {
 		return nil, err
 	}
-	wrapper, err := vm.RunProgram(p.module.program)
+	wrapper, err := vm.RunProgram(program)
 	if err != nil {
 		return nil, moduleError(instance.ctx, err)
 	}
@@ -524,6 +547,10 @@ func (p *jsProvider) newInstance() (*jsInstance, error) {
 
 func (p *jsProvider) hostObject(instance *jsInstance) *goja.Object {
 	id := p.module.manifest.ID
+	statePrefix := moduleStatePrefix + id + "-"
+	if p.module.origin.StateID != "" {
+		statePrefix = "modstate-" + p.module.origin.StateID + "-"
+	}
 	host := instance.vm.NewObject()
 	members := map[string]any{
 		"source":    id,
@@ -540,7 +567,10 @@ func (p *jsProvider) hostObject(instance *jsInstance) *goja.Object {
 				body = instance.bytesOf(request.Body)
 			}
 			response, err := p.fetch(instance.ctx, request, body)
-			result := jsFetchResponse{Status: response.Status, Body: string(response.Body), URL: response.URL, Blocked: response.Blocked, Oversized: response.Oversized}
+			result := jsFetchResponse{Status: response.Status, URL: response.URL, Blocked: response.Blocked, Oversized: response.Oversized}
+			if !request.Binary || err != nil {
+				result.Body = string(response.Body)
+			}
 			if err != nil {
 				instance.failResponse(err, result)
 			}
@@ -558,7 +588,7 @@ func (p *jsProvider) hostObject(instance *jsInstance) *goja.Object {
 			return response
 		},
 		"parseUrl":      parseModuleURL,
-		"preferredSite": func() string { return p.host.PreferredSite(id) },
+		"preferredSite": func() string { return p.host.PreferredSite(p.module.stateKey()) },
 		"resolveRedirects": func(urls goja.Value) goja.Value {
 			var list []string
 			if err := instance.decode(urls, &list); err != nil {
@@ -643,11 +673,11 @@ func (p *jsProvider) hostObject(instance *jsInstance) *goja.Object {
 			return moduleMedia(prepared), err
 		},
 		"loadState": func(name string) (string, error) {
-			data, err := p.host.LoadState(moduleStatePrefix + id + "-" + name)
+			data, err := p.host.LoadState(statePrefix + name)
 			return string(data), err
 		},
 		"saveState": func(name, value string) error {
-			return p.host.SaveState(moduleStatePrefix+id+"-"+name, []byte(value))
+			return p.host.SaveState(statePrefix+name, []byte(value))
 		},
 		"log": func(message string) {
 			if downloader, ok := p.host.(*Downloader); ok {
@@ -795,9 +825,9 @@ func (p *jsProvider) setDynamicHosts(rawHosts []string) ([]string, error) {
 		return nil, err
 	}
 	if hasDownloader {
-		if preferred := downloader.PreferredSite(p.module.manifest.ID); preferred != "" {
+		if preferred := downloader.PreferredSite(p.module.stateKey()); preferred != "" {
 			if _, allowedErr := p.allowedAddress(preferred); allowedErr != nil {
-				downloader.RememberSite(p.module.manifest.ID, "")
+				downloader.RememberSite(p.module.stateKey(), "")
 			}
 		}
 	}
@@ -846,7 +876,10 @@ func (p *jsProvider) redirectValidator() func(*http.Request, []*http.Request) er
 
 func (p *jsProvider) fetchPlaylist(ctx context.Context, request jsPlaylistRequest) (jsPlaylist, error) {
 	media := jsMedia{Credentials: request.Credentials}.providerMedia()
-	playlist, address, err := p.host.FetchPlaylist(ctx, request.URL, request.Referer, media.Credentials)
+	if err := request.MediaTransform.validate(); err != nil {
+		return jsPlaylist{}, err
+	}
+	playlist, address, err := p.host.FetchPlaylist(ctx, request.URL, request.Referer, media.Credentials, request.MediaTransform)
 	return jsPlaylist{Playlist: playlist, URL: address, DurationMS: M3u8Duration(playlist).Milliseconds()}, err
 }
 
@@ -875,8 +908,24 @@ func (p *jsProvider) fetchText(ctx context.Context, request jsTextRequest) (jsTe
 	if usePublicOnly {
 		reqCtx = withPublicNetworkOnly(reqCtx)
 	}
-	response, err := p.host.FetchText(reqCtx, TextRequest{URL: request.URL, Referer: request.Referer, UserAgent: request.UserAgent,
-		Cookie: request.Cookie, NoCache: request.NoCache, Body: moduleBody(request.Body), Mirrors: mirrors})
+	started := time.Now()
+	textRequest := TextRequest{URL: request.URL, Referer: request.Referer, UserAgent: request.UserAgent,
+		Cookie: request.Cookie, NoCache: request.NoCache, Body: moduleBody(request.Body), Mirrors: mirrors}
+	response, err := p.host.FetchText(reqCtx, textRequest)
+	if moduleTracer.Load() != nil {
+		method := "GET"
+		if textRequest.Body != nil {
+			method = "POST"
+		}
+		header := map[string]string{}
+		for name, value := range map[string]string{"Referer": request.Referer, "User-Agent": request.UserAgent, "Cookie": request.Cookie} {
+			if value != "" {
+				header[name] = value
+			}
+		}
+		traceModuleExchange(ModuleExchange{Module: p.module.manifest.ID, Method: method, URL: request.URL, Header: header,
+			Body: textRequest.Body, FinalURL: response.URL, ResponseBody: []byte(response.Body), Elapsed: time.Since(started), Err: err})
+	}
 	if err == nil && discoverySource {
 		p.recordDiscoveredURL("", response.URL)
 		if response.Body != "" {
@@ -899,6 +948,7 @@ func (p *jsProvider) fetch(ctx context.Context, request jsFetchRequest, body []b
 	}
 	noRedirect := request.NoRedirect && p.module.manifest.API >= 2
 	discoverySource := p.isDiscoverySource(request.URL)
+	started := time.Now()
 	response, err := p.host.Fetch(ctx, HTTPRequest{
 		Label: p.module.manifest.Name, Method: request.Method, URL: request.URL, Header: request.Headers,
 		Body: body, Timeout: time.Duration(request.TimeoutMS) * time.Millisecond, Limit: request.Limit,
@@ -906,6 +956,11 @@ func (p *jsProvider) fetch(ctx context.Context, request jsFetchRequest, body []b
 		AcceptJSONStatus: request.AcceptStatus, Ticket: request.Ticket, Direct: request.Direct,
 		PublicNetworkOnly: dynamic, ValidateRedirect: p.redirectValidator(),
 	})
+	if moduleTracer.Load() != nil {
+		traceModuleExchange(ModuleExchange{Module: p.module.manifest.ID, Method: request.Method, URL: request.URL, Header: request.Headers,
+			Body: body, Status: response.Status, FinalURL: response.URL, ResponseHeader: response.Header, ResponseBody: response.Body,
+			Elapsed: time.Since(started), Err: err})
+	}
 	if discoverySource {
 		p.recordDiscoveredResponse(request.URL, response, request.Binary)
 	}

@@ -15,6 +15,7 @@
 
 #include "media_controls.h"
 #include "mini_edge_snap.h"
+#include "network_changes.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -47,9 +48,10 @@ class FlutterWindow : public Win32Window {
                    const std::wstring& hint_body = {});
   void RemoveTrayIcon();
   void ShowTrayMenu();
-  void KeepMiniAspect(WPARAM edge, RECT* frame);
+  void KeepVideoAspect(WPARAM edge, RECT* frame);
   flutter::EncodableValue WindowFrame();
   bool SetWindowFrame(const flutter::EncodableMap& args);
+  void ApplyMinimumTrackSize(HWND window, MINMAXINFO* info) const;
   bool SetBossKey(const flutter::EncodableMap* args);
   void ToggleHidden();
 
@@ -59,13 +61,19 @@ class FlutterWindow : public Win32Window {
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> device_channel_;
+  std::unique_ptr<NetworkChanges> network_changes_;
   std::unique_ptr<MediaControls> media_controls_;
   Microsoft::WRL::ComPtr<ITaskbarList2> taskbar_;
   bool fullscreen_ = false;
   bool restore_maximized_ = false;
+  double minimum_width_ = 0;
+  double minimum_height_ = 0;
+  double portrait_aspect_ = 0;
   int child_resize_defer_depth_ = 0;
   bool deferred_child_resize_ = false;
   bool in_size_move_ = false;
+  bool size_move_sizing_notified_ = false;
+  bool size_move_moving_notified_ = false;
   bool has_resize_timeout_ = false;
   std::chrono::steady_clock::time_point last_resize_timeout_{};
   bool resize_recovery_pending_ = false;

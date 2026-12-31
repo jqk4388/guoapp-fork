@@ -39,9 +39,13 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManagerProvider
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -53,6 +57,7 @@ import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -65,12 +70,14 @@ class ExoPlayerBridge(
     context: Context,
     messenger: BinaryMessenger,
     private val textures: TextureRegistry,
+    private val strings: AppStrings,
 ) {
     private val appContext = context.applicationContext
     private val channel = MethodChannel(messenger, "duanju/exoplayer")
     private val mainHandler = Handler(Looper.getMainLooper())
     private val instances = SparseArray<ExoPlayerInstance>()
     private var nextId = 1
+    private var codecsRequested = false
     private var surfaceProducerHandlesCrop: Boolean? = null
 
     private fun shouldUseImageReaderSurface(): Boolean {
@@ -88,14 +95,32 @@ class ExoPlayerBridge(
         channel.setMethodCallHandler(::onMethodCall)
     }
 
+    private fun preparePlayback(lowMemory: Boolean) {
+        if (codecsRequested) return
+        codecsRequested = true
+        thread(name = "PlaybackCodecs", isDaemon = true) {
+            MediaCodecUtil.warmDecoderInfoCache(MimeTypes.VIDEO_H264, false, false)
+            MediaCodecUtil.warmDecoderInfoCache(MimeTypes.AUDIO_AAC, false, false)
+            MediaCodecUtil.warmDecoderInfoCache(MimeTypes.VIDEO_H265, false, false)
+            if (Build.VERSION.SDK_INT >= 34 && !lowMemory) {
+                LoopbackHttp.warmUp()
+            }
+        }
+    }
+
     private fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "warmUp" -> {
+                if (!isLowMemoryDevice()) preparePlayback(lowMemory = false)
+                result.success(null)
+            }
             "create" -> {
                 val id = nextId++
                 val software = call.argument<Boolean>("software") == true
                 val lowMemory = call.argument<Boolean>("lowMemory") == true || isLowMemoryDevice()
                 val useSurfaceView = !software && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                 val secure = call.argument<Boolean>("secure") == true
+                preparePlayback(lowMemory)
                 val instance = ExoPlayerInstance(
                     id = id,
                     context = appContext,
@@ -120,7 +145,7 @@ class ExoPlayerBridge(
             "open" -> withInstance(call, result) { instance ->
                 val url = call.argument<String>("url").orEmpty()
                 if (url.isEmpty()) {
-                    result.error("invalid_url", "缺少播放地址", null)
+                    result.error("invalid_url", strings[R.string.missing_playback_url], null)
                     return@withInstance
                 }
                 val headers = readHeaders(call.argument<Map<*, *>>("headers"))
@@ -139,9 +164,10 @@ class ExoPlayerBridge(
                 } else {
                     val headers = readHeaders(call.argument<Map<*, *>>("headers"))
                     val tag = call.argument<String>("tag")
+                    val startMs = (call.argument<Number>("startMs")?.toLong() ?: 0L).coerceAtLeast(0L)
                     val drm = call.argument<Map<*, *>>("drm")
                     val subtitles = call.argument<List<*>>("subtitles")
-                    instance.setNext(url, headers, tag, drm, subtitles)
+                    instance.setNext(url, headers, tag, startMs, drm, subtitles)
                 }
                 result.success(null)
             }
@@ -191,7 +217,7 @@ class ExoPlayerBridge(
                 result.success(null)
             }
             "stop" -> withInstance(call, result) { instance ->
-                instance.stop()
+                instance.stop(replacing = call.argument<Boolean>("replacing") == true)
                 result.success(null)
             }
             "seek" -> withInstance(call, result) { instance ->
@@ -241,17 +267,18 @@ class ExoPlayerBridge(
         val id = call.argument<Int>("id")
         val instance = if (id != null) instances.get(id) else null
         if (instance == null) {
-            result.error("missing_player", "播放器实例不存在", null)
+            result.error("missing_player", strings[R.string.missing_player], null)
             return
         }
         action(instance)
     }
 
-    private fun emitEvent(id: Int, event: Map<String, Any?>) {
+    private fun emitEvent(id: Int, event: MutableMap<String, Any?>) {
+        event["id"] = id
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            channel.invokeMethod("event", event + ("id" to id))
+            channel.invokeMethod("event", event)
         } else {
-            mainHandler.post { channel.invokeMethod("event", event + ("id" to id)) }
+            mainHandler.post { channel.invokeMethod("event", event) }
         }
     }
 
@@ -301,7 +328,7 @@ private class ExoPlayerInstance(
     val useSurfaceView: Boolean,
     val secure: Boolean,
     useImageReader: Boolean,
-    private val emit: (Int, Map<String, Any?>) -> Unit,
+    private val emit: (Int, MutableMap<String, Any?>) -> Unit,
 ) : Player.Listener {
 
     private val surfaceHost: VideoSurfaceHost? =
@@ -328,11 +355,14 @@ private class ExoPlayerInstance(
     private var lastSpeedAt = SystemClock.elapsedRealtime()
     private var lastSpeedBps = 0L
 
+    private val loadControl = PlaybackLoadControl(lowMemory)
     private val transferListener = object : TransferListener {
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
             if (isNetwork) Log.d("GuoTransfer", "${dataSpec.httpMethod} ${dataSpec.uri} pos=${dataSpec.position} len=${dataSpec.length}")
         }
-        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+            loadControl.transferAtMs = if (isNetwork) SystemClock.elapsedRealtime() else C.TIME_UNSET
+        }
         override fun onBytesTransferred(
             source: DataSource,
             dataSpec: DataSpec,
@@ -356,7 +386,7 @@ private class ExoPlayerInstance(
         ProxyAwareDataSource(LoopbackDataSource(transferListener), httpFactory.createDataSource())
     }
 
-    private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+    private val defaultSources = sourceFactory(emptyMap())
 
     private val player: ExoPlayer
     private var activeSurface: Surface? = null
@@ -381,6 +411,8 @@ private class ExoPlayerInstance(
         val height: Int,
         val bitrate: Int,
     )
+    private var nextTag: String? = null
+    private var nextStartMs = 0L
     private var hasPlayableVideoTrack = false
     private var unsupportedVideoReported = false
     private var videoFrameObserved = false
@@ -403,7 +435,7 @@ private class ExoPlayerInstance(
             videoFrameObserved = true
             return@Runnable
         }
-        emit(id, mapOf("type" to "error", "message" to "NO_VIDEO_FRAME_RENDERED"))
+        emit(id, mutableMapOf("type" to "error", "message" to "NO_VIDEO_FRAME_RENDERED"))
     }
 
     private val progressPoller = object : Runnable {
@@ -420,30 +452,13 @@ private class ExoPlayerInstance(
         val renderersFactory = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            .forceEnableMediaCodecAsynchronousQueueing()
         if (software) {
             renderersFactory.setMediaCodecSelector(SoftwarePreferredCodecSelector)
         }
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                if (lowMemory) 8_000 else 15_000,
-                if (lowMemory) 20_000 else 35_000,
-                if (lowMemory) 1_000 else 1_500,
-                if (lowMemory) 2_500 else 4_000,
-            )
-            .setTargetBufferBytes(if (lowMemory) 12 * 1024 * 1024 else 32 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
-
         player = ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(
-                DefaultMediaSourceFactory(dataSourceFactory)
-                    .setDrmSessionManagerProvider(
-                        DefaultDrmSessionManagerProvider().apply {
-                            setDrmHttpDataSourceFactory(httpDataSourceFactory)
-                        },
-                    ),
-            )
+            .setMediaSourceFactory(defaultSources)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
 
@@ -468,7 +483,6 @@ private class ExoPlayerInstance(
         subtitles: List<*>? = null,
     ) {
         if (disposed) return
-        applyHeaders(headers)
         resetVideoTrackState()
         surfaceHost?.resetCrop()
         textTrackGroups = emptyList()
@@ -479,13 +493,15 @@ private class ExoPlayerInstance(
         lastVideoHeight = 0
         lastVideoRotation = 0
         currentTag = tag
-        val item = buildMediaItem(url, tag, drm, subtitles)
-        player.setMediaItem(item, startMs)
+        nextTag = null
+        nextStartMs = 0L
+        player.setMediaSource(mediaSource(url, headers, tag, drm, subtitles), startMs)
         player.playWhenReady = play
         player.prepare()
+        handler.removeCallbacks(stopIdle)
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "state",
                 "playing" to play,
                 "completed" to false,
@@ -502,20 +518,24 @@ private class ExoPlayerInstance(
         url: String,
         headers: Map<String, String>,
         tag: String?,
+        startMs: Long,
         drm: Map<*, *>? = null,
         subtitles: List<*>? = null,
     ) {
         if (disposed || player.mediaItemCount == 0) return
-        applyHeaders(headers)
+        nextTag = tag
+        nextStartMs = startMs.coerceAtLeast(0L)
         val currentIndex = player.currentMediaItemIndex
         val nextIndex = currentIndex + 1
         while (player.mediaItemCount > nextIndex) {
             player.removeMediaItem(player.mediaItemCount - 1)
         }
-        player.addMediaItem(buildMediaItem(url, tag, drm, subtitles))
+        player.addMediaSource(mediaSource(url, headers, tag, drm, subtitles))
     }
 
     fun clearNext() {
+        nextTag = null
+        nextStartMs = 0L
         if (disposed || player.mediaItemCount <= 1) return
         val currentIndex = player.currentMediaItemIndex
         val nextIndex = currentIndex + 1
@@ -526,7 +546,15 @@ private class ExoPlayerInstance(
 
     fun advanceNext(play: Boolean): Boolean {
         if (disposed || !player.hasNextMediaItem()) return false
-        player.seekToNextMediaItem()
+        val nextIndex = player.nextMediaItemIndex
+        val startMs = nextStartMs
+        nextStartMs = 0L
+        nextTag = null
+        if (startMs > 0L) {
+            player.seekTo(nextIndex, startMs)
+        } else {
+            player.seekToNextMediaItem()
+        }
         player.playWhenReady = play
         if (player.playbackState == Player.STATE_IDLE) {
             player.prepare()
@@ -560,19 +588,31 @@ private class ExoPlayerInstance(
         }
     }
 
-    fun stop() {
+    private val stopIdle = Runnable {
+        if (!disposed && player.mediaItemCount == 0) player.stop()
+    }
+
+    fun stop(replacing: Boolean = false) {
         if (disposed) return
         handler.removeCallbacks(progressPoller)
+        handler.removeCallbacks(stopIdle)
         resetVideoTrackState()
-        player.stop()
+        val state = player.playbackState
+        if (replacing && !lowMemory && (state == Player.STATE_READY || state == Player.STATE_BUFFERING)) {
+            handler.postDelayed(stopIdle, 1_000L)
+        } else {
+            player.stop()
+        }
         player.clearMediaItems()
         currentTag = null
+        nextTag = null
+        nextStartMs = 0L
         lastPositionMs = -1L
         lastBufferedMs = -1L
         lastDurationMs = -1L
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "state",
                 "playing" to false,
                 "completed" to false,
@@ -594,13 +634,13 @@ private class ExoPlayerInstance(
     fun setRate(rate: Float) {
         if (disposed) return
         player.playbackParameters = PlaybackParameters(rate)
-        emit(id, mapOf("type" to "rate", "rate" to rate.toDouble()))
+        emit(id, hashMapOf("type" to "rate", "rate" to rate.toDouble()))
     }
 
     fun setVolume(volume: Float) {
         if (disposed) return
         player.volume = (volume / 100f).coerceIn(0f, 1f)
-        emit(id, mapOf("type" to "volume", "volume" to volume.toDouble()))
+        emit(id, hashMapOf("type" to "volume", "volume" to volume.toDouble()))
     }
 
     fun setProgressInterval(intervalMs: Long) {
@@ -709,10 +749,12 @@ private class ExoPlayerInstance(
         )
     }
 
-    private fun applyHeaders(headers: Map<String, String>) {
-        if (headers.isEmpty()) return
-        val filtered = LinkedHashMap<String, String>()
+    private fun sourceFactory(
+        headers: Map<String, String>,
+        loopbackMp4: Boolean = false,
+    ): DefaultMediaSourceFactory {
         var userAgent: String? = null
+        val filtered = LinkedHashMap<String, String>()
         for ((key, value) in headers) {
             if (value.isEmpty()) continue
             if (key.equals("User-Agent", ignoreCase = true)) {
@@ -721,26 +763,38 @@ private class ExoPlayerInstance(
                 filtered[key] = value
             }
         }
-        if (userAgent != null) {
-            httpFactory.setUserAgent(userAgent)
-        }
-        if (filtered.isNotEmpty()) {
-            httpFactory.setDefaultRequestProperties(filtered)
-        }
+        val http = if (loopbackMp4) {
+            LoopbackHttp.factory(userAgent, filtered)
+        } else {
+            null
+        } ?: DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+            .setUserAgent(userAgent)
+            .setDefaultRequestProperties(filtered)
+        val dataSources = DefaultDataSource.Factory(context, http)
+            .setTransferListener(transferListener)
+        return DefaultMediaSourceFactory(dataSources)
+            .setDrmSessionManagerProvider(
+                DefaultDrmSessionManagerProvider().apply {
+                    setDrmHttpDataSourceFactory(httpDataSourceFactory)
+                },
+            )
     }
 
-    private fun buildMediaItem(
+    private fun mediaSource(
         url: String,
+        headers: Map<String, String>,
         tag: String?,
-        drm: Map<*, *>?,
-        subtitles: List<*>?,
-    ): MediaItem {
+        drm: Map<*, *>? = null,
+        subtitles: List<*>? = null,
+    ): MediaSource {
         val uri = if (url.startsWith("/")) Uri.fromFile(File(url)) else Uri.parse(url)
         val builder = MediaItem.Builder().setUri(uri)
         if (!tag.isNullOrEmpty()) {
             builder.setMediaId(tag)
         }
-
         // 外挂字幕：label 回填字幕 URI，Dart 侧据此反查文本轨索引。
         val configurations = ArrayList<MediaItem.SubtitleConfiguration>()
         subtitles?.forEach { raw ->
@@ -789,7 +843,16 @@ private class ExoPlayerInstance(
                 builder.setDrmConfiguration(drmBuilder.build())
             }
         }
-        return builder.build()
+
+        val loopbackMp4 = Build.VERSION.SDK_INT >= 34 && !lowMemory &&
+            uri.scheme == "http" && uri.host == "127.0.0.1" &&
+            uri.lastPathSegment?.endsWith(".mp4", ignoreCase = true) == true
+        val sources = if (headers.isEmpty() && !loopbackMp4) {
+            defaultSources
+        } else {
+            sourceFactory(headers, loopbackMp4)
+        }
+        return sources.createMediaSource(builder.build())
     }
 
     private fun subtitleMimeType(mime: String?, url: String): String {
@@ -931,7 +994,7 @@ private class ExoPlayerInstance(
         lastDurationMs = durationMs
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "progress",
                 "positionMs" to positionMs,
                 "bufferedMs" to bufferedMs,
@@ -944,7 +1007,7 @@ private class ExoPlayerInstance(
         if (disposed) return
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "videoCrop",
                 "left" to left,
                 "top" to top,
@@ -979,9 +1042,13 @@ private class ExoPlayerInstance(
         lastVideoWidth = width
         lastVideoHeight = height
         lastVideoRotation = rotation
+        sendVideoSize(width, height, rotation)
+    }
+
+    private fun sendVideoSize(width: Int, height: Int, rotation: Int) {
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "videoSize",
                 "width" to width,
                 "height" to height,
@@ -990,14 +1057,25 @@ private class ExoPlayerInstance(
         )
     }
 
+    private fun sendPreopenLayout(tracks: Tracks) {
+        if (player.playWhenReady || lastVideoWidth != 0) return
+        val selected = tracks.groups.singleOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected } ?: return
+        if (selected.length != 1) return
+        val format = selected.getTrackFormat(0)
+        if (format.width <= 0 || format.height <= 0 || format.rotationDegrees != 0 ||
+            format.pixelWidthHeightRatio != 1f || format.sampleMimeType?.startsWith("video/") != true
+        ) return
+        sendVideoSize(format.width, format.height, 0)
+    }
+
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (disposed) return
         val buffering = playbackState == Player.STATE_BUFFERING
-        val completed = playbackState == Player.STATE_ENDED
+        val completed = playbackState == Player.STATE_ENDED && player.mediaItemCount > 0
         emitProgress(force = true)
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "playbackState",
                 "buffering" to buffering,
                 "completed" to completed,
@@ -1010,7 +1088,7 @@ private class ExoPlayerInstance(
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         if (disposed) return
-        emit(id, mapOf("type" to "playing", "playing" to isPlaying))
+        emit(id, hashMapOf("type" to "playing", "playing" to isPlaying))
         emitProgress(force = true)
         updateProgressPolling()
         updateFirstFrameWatchdog()
@@ -1119,13 +1197,13 @@ private class ExoPlayerInstance(
                 } else {
                     "UNSUPPORTED_VIDEO_TRACK: ${unsupportedVideoCodecs.joinToString(",")}"
                 }
-                emit(id, mapOf("type" to "error", "message" to detail))
+                emit(id, hashMapOf("type" to "error", "message" to detail))
             }
             return
         }
         emit(
             id,
-            mapOf(
+            hashMapOf(
                 "type" to "tracks",
                 "hasVideo" to hasPlayableVideo,
                 "hasAudio" to hasAudio,
@@ -1133,32 +1211,56 @@ private class ExoPlayerInstance(
                 "videoQualities" to videoQualities,
             ),
         )
-        emitVideoSize(player.videoSize)
+        val size = player.videoSize
+        if (size.width > 0 && size.height > 0) {
+            emitVideoSize(size)
+        } else if (hasPlayableVideo) {
+            sendPreopenLayout(tracks)
+        }
         updateFirstFrameWatchdog()
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         if (disposed || mediaItem == null) return
-        val nextTag = mediaItem.mediaId
-        if (nextTag.isNotEmpty() && nextTag != currentTag &&
+        val nextItemTag = mediaItem.mediaId
+        if (nextItemTag.isNotEmpty() && nextItemTag != currentTag &&
             (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK)
         ) {
-            currentTag = nextTag
+            var autoSeekMs = 0L
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                if (nextTag == nextItemTag && nextStartMs > 0L) {
+                    autoSeekMs = nextStartMs
+                }
+                nextTag = null
+                nextStartMs = 0L
+            } else if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK &&
+                nextTag == nextItemTag
+            ) {
+                nextTag = null
+                nextStartMs = 0L
+            }
+            currentTag = nextItemTag
             resetVideoTrackState()
             surfaceHost?.resetCrop()
             val currentIndex = player.currentMediaItemIndex
             if (currentIndex > 0) {
                 player.removeMediaItems(0, currentIndex)
             }
+            if (autoSeekMs > 0L) {
+                val duration = player.duration
+                if (duration == C.TIME_UNSET || autoSeekMs < duration - 5_000L) {
+                    player.seekTo(autoSeekMs)
+                }
+            }
             lastPositionMs = -1L
             lastBufferedMs = -1L
             lastDurationMs = -1L
             emit(
                 id,
-                mapOf(
+                hashMapOf(
                     "type" to "transition",
-                    "tag" to nextTag,
+                    "tag" to nextItemTag,
                     "auto" to (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO),
                 ),
             )
@@ -1201,7 +1303,7 @@ private class ExoPlayerInstance(
                 append(']')
             }
         }
-        emit(id, mapOf("type" to "error", "message" to detail))
+        emit(id, hashMapOf("type" to "error", "message" to detail))
     }
 
     private fun handleSurfaceAvailable() {
@@ -1230,6 +1332,7 @@ private class ExoPlayerInstance(
         if (disposed) return
         disposed = true
         handler.removeCallbacks(progressPoller)
+        handler.removeCallbacks(stopIdle)
         cancelFirstFrameWatchdog()
         player.removeListener(this)
         decodedExporter?.stop()
@@ -1239,6 +1342,39 @@ private class ExoPlayerInstance(
         player.clearVideoSurface()
         player.release()
         surfaceHost?.release()
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class PlaybackLoadControl(
+    lowMemory: Boolean,
+    minMs: Int = if (lowMemory) 8_000 else 15_000,
+    maxMs: Int = if (lowMemory) 20_000 else 35_000,
+    startMs: Int = 250,
+    resumeMs: Int = 1_500,
+) : DefaultLoadControl(
+    DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+    minMs, minMs, maxMs, maxMs,
+    startMs, startMs, resumeMs, resumeMs,
+    (if (lowMemory) 12 else 32) * 1024 * 1024,
+    false, false,
+    if (lowMemory) 5_000 else 10_000,
+    true, emptyMap(),
+) {
+    @Volatile var transferAtMs = C.TIME_UNSET
+    private val policy = PlaybackBufferPolicy()
+
+    override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+        val defaultReady = super.shouldStartPlayback(parameters)
+        val transfer = transferAtMs
+        if (parameters.targetLiveOffsetUs != C.TIME_UNSET || transfer == C.TIME_UNSET) return defaultReady
+        val now = SystemClock.elapsedRealtime()
+        val bufferedMs = (parameters.bufferedDurationUs / (1000.0 * parameters.playbackSpeed)).toLong()
+        return if (parameters.rebuffering) {
+            defaultReady || policy.canResume(now, parameters.lastRebufferRealtimeMs, bufferedMs)
+        } else {
+            policy.canStart(defaultReady, parameters.playbackPositionUs, now - transfer, bufferedMs)
+        }
     }
 }
 

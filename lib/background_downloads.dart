@@ -11,10 +11,15 @@ import 'app_build.dart';
 
 @pragma('vm:entry-point')
 void downloadServiceEntry() {
+  DiaryService.installErrorHandlers();
   FlutterForegroundTask.setTaskHandler(DownloadTaskHandler());
 }
 
 const _languageDataKey = 'language';
+
+List<NotificationButton> get _downloadButtons => [
+  NotificationButton(id: 'pause', text: tr('暂停下载')),
+];
 
 class BackgroundDownloads {
   static Future<void> syncLanguage(String setting) async {
@@ -58,7 +63,7 @@ class BackgroundDownloads {
   static Future<void> ensureStarted() async {
     if (!Platform.isAndroid) return;
     await prepare();
-    await syncLanguage(languageSetting);
+    await syncLanguage(appLocale.languageCode);
     if (await FlutterForegroundTask.isRunningService) return;
     await FlutterForegroundTask.requestNotificationPermission();
     final result = await FlutterForegroundTask.startService(
@@ -66,11 +71,11 @@ class BackgroundDownloads {
       serviceTypes: [ForegroundServiceTypes.dataSync],
       notificationTitle: appName,
       notificationText: tr('正在准备后台任务'),
-      notificationButtons: [NotificationButton(id: 'pause', text: tr('暂停下载'))],
+      notificationButtons: _downloadButtons,
       callback: downloadServiceEntry,
     );
     if (result is ServiceRequestFailure) {
-      DiaryService.add('[Download] 后台下载服务启动失败：${result.error}');
+      DiaryService.add('[Download] 后台下载服务启动失败：${result.error.runtimeType}');
       throw AppFailure(tr('后台下载服务启动失败，请确认已允许通知、系统没有限制本应用后台运行，或保持应用在前台后重试。'));
     }
   }
@@ -88,6 +93,11 @@ class DownloadTaskHandler extends TaskHandler {
     );
     applyLanguage(language ?? 'zh');
     await repository.initialize();
+    repository.attachDiagnostics(clearRun: () async {});
+    DiaryService.add(
+      '[Download] Background service started',
+      event: 'download.start',
+    );
     await _update();
   }
 
@@ -123,20 +133,23 @@ class DownloadTaskHandler extends TaskHandler {
       final converting = jobs.where((job) => job.converting).length;
       await FlutterForegroundTask.updateService(
         notificationTitle: appName,
+        notificationButtons: _downloadButtons,
         notificationText: active.isNotEmpty
             ? tr('{0} 集下载中 · {1} MB', [
                 active.length,
                 (bytes / 1048576).toStringAsFixed(1),
               ])
             : work > 0 && converting > 0
-            ? tr('{0} 集正在处理', [converting])
+            ? tr('待处理和处理中共 {0} 集', [converting])
             : work > 0
             ? tr('正在合并或迁移本地视频')
             : tr('下载已完成或暂停'),
       );
-    } catch (_) {
+    } catch (error) {
+      DiaryService.add('[Download] Poll failed: ${error.runtimeType}');
       await FlutterForegroundTask.updateService(
         notificationTitle: appName,
+        notificationButtons: _downloadButtons,
         notificationText: tr('正在等待下载任务'),
       );
     } finally {
@@ -156,6 +169,7 @@ class DownloadTaskHandler extends TaskHandler {
 
   @override
   Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
+    await DiaryService.prepareForExit();
     if (isTimeout) {
       await repository.controlDownloads('pauseAll');
       await FFmpegKit.cancel();

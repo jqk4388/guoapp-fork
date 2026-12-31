@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -14,13 +12,8 @@ import (
 func (d *Downloader) loadRankingCache() {
 	cache := &d.rankings
 	cache.pages, cache.pending = map[string]RankingPage{}, map[string]*rankingCall{}
-	file, err := os.Open(filepath.Join(d.cfg.cacheDir, "rankings.json"))
+	body, err := readNativeCacheFile(filepath.Join(d.cfg.cacheDir, "rankings.json"), 8<<20)
 	if err != nil {
-		return
-	}
-	defer file.Close()
-	body, err := io.ReadAll(io.LimitReader(file, (8<<20)+1))
-	if err != nil || len(body) > 8<<20 {
 		return
 	}
 	var pages map[string]RankingPage
@@ -47,10 +40,16 @@ func (d *Downloader) loadRankingCache() {
 	}
 }
 
-func (d *Downloader) writeRankingCacheLocked() {
+type rankingCacheSnapshot struct {
+	version uint64
+	pages   map[string]RankingPage
+}
+
+func (d *Downloader) snapshotRankingCacheLocked() rankingCacheSnapshot {
 	if d.cfg.cacheDir == "" {
-		return
+		return rankingCacheSnapshot{}
 	}
+	d.rankings.version++
 	filtered := make(map[string]RankingPage, len(d.rankings.pages))
 	for key, page := range d.rankings.pages {
 		if d.rankings.incognito[key] {
@@ -61,10 +60,27 @@ func (d *Downloader) writeRankingCacheLocked() {
 		}
 		filtered[key] = page
 	}
-	body, err := json.Marshal(filtered)
+	return rankingCacheSnapshot{version: d.rankings.version, pages: filtered}
+}
+
+func (d *Downloader) writeRankingCacheSnapshot(snapshot rankingCacheSnapshot) {
+	if d.cfg.cacheDir == "" || snapshot.pages == nil {
+		return
+	}
+	d.rankings.writeMu.Lock()
+	defer d.rankings.writeMu.Unlock()
+	if snapshot.version <= d.rankings.writtenVersion {
+		return
+	}
+	d.rankings.writtenVersion = snapshot.version
+	body, err := json.Marshal(snapshot.pages)
 	if err == nil && len(body) <= 8<<20 {
 		_ = writeNativeCacheFile(filepath.Join(d.cfg.cacheDir, "rankings.json"), body)
 	}
+}
+
+func (d *Downloader) writeRankingCacheLocked() {
+	d.writeRankingCacheSnapshot(d.snapshotRankingCacheLocked())
 }
 
 func (engine *nativeEngine) nativeRanking(ctx context.Context, input nativeInput) (any, error) {
@@ -85,20 +101,28 @@ func (engine *nativeEngine) nativeRanking(ctx context.Context, input nativeInput
 		Metric string       `json:"metric,omitempty"`
 	}
 	items := make([]item, 0, len(page.Items))
+	dramas := make([]LibraryDrama, 0, len(page.Items))
+	normalized := make([]LibraryDrama, len(page.Items))
+	for i, row := range page.Items {
+		normalized[i] = NativeNormalize(row.Drama)
+	}
 	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	library := map[string]LibraryDrama{}
-	for _, drama := range engine.catalogs[board.Source] {
-		library[drama.ID] = drama
-	}
-	for _, row := range page.Items {
-		drama := NativeNormalize(row.Drama)
-		if old, found := library[drama.ID]; found {
-			drama = MergeNativeDrama(old, drama)
+	for i := range normalized {
+		if old, exists := engine.lookupDramaLocked(board.Source, normalized[i].ID); exists {
+			normalized[i] = MergeNativeDrama(old, normalized[i])
 		}
-		items = append(items, item{Rank: row.Rank, Drama: drama, Metric: row.Metric})
 	}
-	return map[string]any{"boardId": page.BoardID, "page": page.Page, "items": items,
+	engine.mu.Unlock()
+	for i, row := range page.Items {
+		drama := normalized[i]
+		items = append(items, item{Rank: row.Rank, Drama: drama, Metric: row.Metric})
+		dramas = append(dramas, drama)
+	}
+	response := map[string]any{"boardId": page.BoardID, "page": page.Page, "items": items,
 		"hasMore": page.HasMore, "totalPages": page.TotalPages, "updatedText": page.UpdatedText,
-		"fetchedAt": page.FetchedAt, "stale": page.Stale, "warning": page.Warning}, nil
+		"fetchedAt": page.FetchedAt, "stale": page.Stale, "warning": page.Warning}
+	if coverPaths := engine.covers.cachedPaths(dramas); len(coverPaths) > 0 {
+		response["coverPaths"] = coverPaths
+	}
+	return response, nil
 }

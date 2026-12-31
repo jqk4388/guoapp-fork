@@ -130,7 +130,7 @@ type Host interface {
 	PreferredSite(source string) string
 	RememberSite(source, site string)
 	FetchText(ctx context.Context, request TextRequest) (TextResponse, error)
-	FetchPlaylist(ctx context.Context, address, referer string, credentials *MediaCredentials) (playlist, finalURL string, err error)
+	FetchPlaylist(ctx context.Context, address, referer string, credentials *MediaCredentials, transform MediaTransform) (playlist, finalURL string, err error)
 	LoadState(name string) ([]byte, error)
 	SaveState(name string, data []byte) error
 	PrepareWebMedia(ctx context.Context, media ProviderMedia, sourceName string) (ProviderMedia, error)
@@ -172,11 +172,11 @@ func (d *Downloader) FinishMedia(ctx context.Context, media ProviderMedia, sourc
 	return d.finishProviderMedia(ctx, media, source)
 }
 
-func (d *Downloader) FetchPlaylist(ctx context.Context, address, referer string, credentials *MediaCredentials) (string, string, error) {
+func (d *Downloader) FetchPlaylist(ctx context.Context, address, referer string, credentials *MediaCredentials, transform MediaTransform) (string, string, error) {
 	if credentials != nil {
 		ctx = providerMediaContext(ctx, credentials)
 	}
-	return d.fetchMediaPlaylist(ctx, address, referer)
+	return d.fetchMediaPlaylist(ctx, address, referer, transform.Playlist)
 }
 
 func (d *Downloader) Fetch(ctx context.Context, input HTTPRequest) (HTTPResponse, error) {
@@ -454,15 +454,30 @@ func (d *Downloader) takeReservation(ticket uint64) (func(), bool) {
 	return entry.release, true
 }
 
+func (d *Downloader) siteKey(source string) string {
+	if !strings.Contains(source, "|") {
+		if p, ok := d.provider(source); ok {
+			return providerStateKey(p)
+		}
+	}
+	return source
+}
+
 func (d *Downloader) PreferredSite(source string) string {
+	source = d.siteKey(source)
 	d.providerMu.Lock()
 	defer d.providerMu.Unlock()
 	return d.providerHosts[source]
 }
 
 func (d *Downloader) RememberSite(source, site string) {
+	source = d.siteKey(source)
 	d.providerMu.Lock()
 	defer d.providerMu.Unlock()
+	if site == "" {
+		delete(d.providerHosts, source)
+		return
+	}
 	if d.providerHosts == nil {
 		d.providerHosts = map[string]string{}
 	}

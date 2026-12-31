@@ -6,16 +6,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 
+import '../../android_exo_player.dart';
 import '../../app_language.dart';
 import '../../media_controls.dart';
 import '../../playback_preferences.dart';
+import '../../playback_seek_preview.dart';
 import '../../playback_session.dart';
 import '../../source_account.dart';
 import '../../subtitle_controller.dart';
 import '../../subtitle_overlay.dart';
 import '../app_scope.dart';
 import '../settings/source_account_view.dart';
+import '../theme/app_theme.dart';
 import '../theme/motion.dart';
+import '../widgets/choice_panel.dart';
 import '../widgets/contained_slider.dart';
 import '../widgets/motion/motion_widgets.dart';
 import 'cast_page.dart';
@@ -26,7 +30,9 @@ import 'playback_sheets.dart';
 import 'player_lock.dart';
 import 'player_status.dart';
 import 'player_video.dart';
+import 'skip_settings.dart';
 import 'swipe_controls.dart';
+import 'window_opacity.dart';
 
 String formatClock(Duration value) {
   final seconds = value.inSeconds;
@@ -35,7 +41,7 @@ String formatClock(Duration value) {
   return seconds >= 3600 ? '${seconds ~/ 3600}:$clock' : clock;
 }
 
-enum _Popup { quality, speed, fit, sleep, volume, subtitle }
+enum _Popup { quality, speed, fit, skip, sleep, volume, opacity, subtitle }
 
 class PlayerSurface extends StatefulWidget {
   const PlayerSurface({
@@ -46,7 +52,7 @@ class PlayerSurface extends StatefulWidget {
     required this.fullscreen,
     required this.wide,
     required this.onFullscreen,
-    required this.onWide,
+    this.onWide,
     this.onWheel,
     this.onPointerDown,
     this.onMiniWindow,
@@ -59,7 +65,7 @@ class PlayerSurface extends StatefulWidget {
   final bool fullscreen;
   final bool wide;
   final VoidCallback onFullscreen;
-  final VoidCallback onWide;
+  final VoidCallback? onWide;
   final bool Function(PointerSignalEvent)? onWheel;
   final bool Function(PointerDownEvent)? onPointerDown;
   final VoidCallback? onMiniWindow;
@@ -67,10 +73,10 @@ class PlayerSurface extends StatefulWidget {
   final ValueChanged<String> onSay;
 
   @override
-  State<PlayerSurface> createState() => _PlayerSurfaceState();
+  State<PlayerSurface> createState() => PlayerSurfaceState();
 }
 
-class _PlayerSurfaceState extends State<PlayerSurface> {
+class PlayerSurfaceState extends State<PlayerSurface> {
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   final _links = {for (final popup in _Popup.values) popup: LayerLink()};
   Timer? _hideTimer;
@@ -87,30 +93,66 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
   int _streakTaps = 0;
   bool _holding = false;
   bool _visible = true;
+  bool _desktopPaused = false;
   bool _overBar = false;
+  bool _moreOpen = false;
+  bool _draggingOpacity = false;
+  bool _overOpacity = false;
+  final _opacityClick = Stopwatch();
   bool _pointer = false;
   _Popup? _popup;
-  double? _seekValue;
-  double? _seekTarget;
-  Timer? _seekTimer;
+  bool _hoverPopup = false;
+  late final _seek = PlaybackSeekPreview(
+    () => _session,
+    onSettled: () {
+      if (_desktopPaused) _scheduleHide();
+    },
+  );
   Player? _bound;
+  final _textWidthCache = <(String, bool, TextScaler), double>{};
 
   PlaybackSession get _session => widget.handle.session;
-
-  void _endSeek() {
-    _seekTimer?.cancel();
-    _seekTarget = null;
-    _seekValue = null;
-  }
 
   @override
   void initState() {
     super.initState();
     _session.addListener(_bind);
+    _session.skipNotice.addListener(_onSkipNotice);
     _bind();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+  }
+
+  @override
+  void didUpdateWidget(PlayerSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.handle.session, _session)) {
+      oldWidget.handle.session.removeListener(_bind);
+      oldWidget.handle.session.skipNotice.removeListener(_onSkipNotice);
+      _session.addListener(_bind);
+      _session.skipNotice.addListener(_onSkipNotice);
+      _bind();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+    } else if (oldWidget.touch != widget.touch) {
+      _bind();
+    }
+  }
+
+  void _onSkipNotice() {
+    if (!mounted) return;
+    final message = _session.takePendingSkipNotice();
+    if (message != null) widget.onSay(message);
   }
 
   void _bind() {
+    _seek.syncSource();
+    final paused = !widget.touch && _session.ready && _session.paused;
+    if (paused != _desktopPaused) {
+      _desktopPaused = paused;
+      if (paused) {
+        _visible = true;
+        _scheduleHide();
+      }
+    }
     final player = _session.player;
     if (identical(player, _bound)) return;
     _bound = player;
@@ -119,20 +161,6 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     }
     _subscriptions.clear();
     final stream = player.stream;
-    _subscriptions.add(
-      stream.position.listen((position) {
-        final target = _seekTarget;
-        if (target != null && (position.inMilliseconds - target).abs() < 1000) {
-          _endSeek();
-        }
-        if (_controlsVisible) _refresh();
-      }),
-    );
-    _subscriptions.add(
-      stream.buffer.listen((_) {
-        if (_controlsVisible) _refresh();
-      }),
-    );
     for (final changes in [stream.duration, stream.buffering, stream.volume]) {
       _subscriptions.add(changes.listen((_) => _refresh()));
     }
@@ -147,10 +175,11 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
   @override
   void dispose() {
     _session.removeListener(_bind);
+    _session.skipNotice.removeListener(_onSkipNotice);
     _hideTimer?.cancel();
     _pointerTimer?.cancel();
     _closeTimer?.cancel();
-    _seekTimer?.cancel();
+    _seek.dispose();
     _tapTimer?.cancel();
     _streakTimer?.cancel();
     if (_holding) _session.endBoost();
@@ -166,7 +195,10 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
 
   bool get _controlsVisible =>
       !_session.locked &&
-      (_visible || _session.paused || _session.stalled || !_session.ready);
+      (_visible ||
+          (widget.touch && _session.paused) ||
+          _session.stalled ||
+          !_session.ready);
 
   bool get _lockable => widget.touch && widget.fullscreen && !desktopPlatform;
 
@@ -190,14 +222,17 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    _hideTimer = Timer(Duration(milliseconds: widget.touch ? 3000 : 500), () {
+    final delay = _desktopPaused
+        ? const Duration(seconds: 2)
+        : Duration(milliseconds: widget.touch ? 3000 : 500);
+    _hideTimer = Timer(delay, () {
+      if (!mounted) return;
       final state = _session.player.state;
-      if (!mounted ||
-          _overBar ||
+      if (_moreOpen ||
           _popup != null ||
-          _seekValue != null ||
-          !state.playing ||
-          state.buffering ||
+          _seek.value != null ||
+          (!_desktopPaused &&
+              (_overBar || !state.playing || state.buffering)) ||
           _session.boosting) {
         return;
       }
@@ -206,6 +241,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
   }
 
   void _movePointer() {
+    if (_desktopPaused && !_overBar) _show();
     if (!_pointer) setState(() => _pointer = true);
     _pointerTimer?.cancel();
     _pointerTimer = Timer(const Duration(seconds: 1), () {
@@ -219,20 +255,48 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     _scheduleHide();
   }
 
-  void _open(_Popup popup) {
+  void _openOpacity() {
+    if (_opacityClick.isRunning && _opacityClick.elapsed <= kDoubleTapTimeout) {
+      _opacityClick.stop();
+      resetWindowOpacity();
+    } else {
+      _opacityClick
+        ..reset()
+        ..start();
+    }
+    _open(_Popup.opacity);
+  }
+
+  void _open(_Popup popup, {bool hover = false}) {
+    if (_moreOpen || _draggingOpacity) return;
     _closeTimer?.cancel();
-    if (_popup != popup) setState(() => _popup = popup);
+    if (_popup != popup) {
+      setState(() {
+        _popup = popup;
+        _hoverPopup = hover;
+      });
+    }
     _show();
   }
 
-  void _closeLater() {
+  void _closeLater(_Popup popup) {
+    if (_draggingOpacity || _popup != popup || (widget.touch && !_hoverPopup)) {
+      return;
+    }
     _closeTimer?.cancel();
     _closeTimer = Timer(const Duration(milliseconds: 200), _close);
+  }
+
+  bool dismissPopup() {
+    if (_popup == null) return false;
+    _close();
+    return true;
   }
 
   void _close() {
     _closeTimer?.cancel();
     if (!mounted || _popup == null) return;
+    _draggingOpacity = false;
     setState(() => _popup = null);
     _scheduleHide();
   }
@@ -273,17 +337,18 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
   }
 
   void _wheel(PointerSignalEvent event) {
-    if (_overBar || _popup != null) return;
+    if (_overBar || _popup != null || _moreOpen) return;
     widget.onWheel?.call(event);
   }
 
   void _pointerDown(PointerDownEvent event) {
-    if (_overBar || _popup != null) return;
+    if (_overBar || _popup != null || _moreOpen) return;
     widget.onPointerDown?.call(event);
   }
 
   void _desktopPointerDown(PointerDownEvent event) {
     _pointerDown(event);
+    if (dismissPopup()) return;
     if (event.buttons == kPrimaryMouseButton) {
       _primaryPointer = event.pointer;
       _primaryDown = event.position;
@@ -343,7 +408,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           (event.position - down).distance > kTouchSlop) {
         return;
       }
-      widget.onWide();
+      widget.onWide?.call();
     }
   }
 
@@ -412,17 +477,35 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     _session.endBoost();
   }
 
+  void _saveFailed() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(tr('播放偏好未能保存，请重试'))));
+  }
+
   Future<void> _change(Future<void> Function() change) async {
     _close();
     widget.onSurface();
     try {
       await change();
     } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(tr('播放偏好未能保存，请重试'))));
+      _saveFailed();
     }
+  }
+
+  Future<void> _openDanmakuSettings() async {
+    _close();
+    _hideTimer?.cancel();
+    _overBar = false;
+    await showDanmakuSettingsDrawer(
+      context,
+      session: _session,
+      onFailure: _saveFailed,
+    );
+    if (!mounted) return;
+    widget.onSurface();
+    _scheduleHide();
   }
 
   @override
@@ -467,9 +550,11 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                 onPointerDown: _pointerDown,
                 child: SwipeControls(
                   session: _session,
-                  enabled: widget.fullscreen && !locked,
+                  enabled: !locked,
                   levels: _session.store.playbackPreferences.swipeLevels,
-                  episodes: _session.store.playbackPreferences.swipeEpisodes,
+                  episodes:
+                      widget.fullscreen &&
+                      _session.store.playbackPreferences.swipeEpisodes,
                   child: LayoutBuilder(
                     builder: (context, constraints) => GestureDetector(
                       behavior: HitTestBehavior.opaque,
@@ -516,7 +601,9 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                 null => null,
               },
             ),
-            _pausedMark(_session.ready && _session.paused),
+            _pausedMark(
+              _session.ready && _session.paused && (widget.touch || !visible),
+            ),
             FadePresence(
               scaleFrom: .9,
               child: _streak != 0 ? _streakBadge() : null,
@@ -528,8 +615,8 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                   excluding: !visible,
                   child: AnimatedOpacity(
                     opacity: visible ? 1 : 0,
-                    duration: state.playing
-                        ? const Duration(milliseconds: 180)
+                    duration: state.playing || _desktopPaused
+                        ? Motion.of(context, const Duration(milliseconds: 180))
                         : Duration.zero,
                     child: Listener(
                       onPointerDown: widget.touch
@@ -556,27 +643,12 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                 },
               ),
             ),
-            if (popup != null && widget.touch)
+            if (popup != null && widget.touch && !_hoverPopup)
               GestureDetector(behavior: HitTestBehavior.opaque, onTap: _close),
-            if (popup != null)
-              Positioned(
-                left: 0,
-                top: 0,
-                child: CompositedTransformFollower(
-                  link: _links[popup]!,
-                  showWhenUnlinked: false,
-                  targetAnchor: Alignment.topCenter,
-                  followerAnchor: Alignment.bottomCenter,
-                  offset: const Offset(0, -6),
-                  child: MouseRegion(
-                    onEnter: (_) => _closeTimer?.cancel(),
-                    onExit: (_) => _closeLater(),
-                    child: _PopupEnter(
-                      key: ValueKey(popup),
-                      child: _popupBody(context, popup),
-                    ),
-                  ),
-                ),
+            for (final anchor in _Popup.values)
+              Positioned.fill(
+                key: ValueKey(anchor),
+                child: _popupLayer(context, anchor, popup == anchor),
               ),
             _hint(),
             if (_session.saveWarning case final warning?) _saveWarning(warning),
@@ -665,13 +737,6 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
   }
 
   Widget _controls(BuildContext context, bool visible) {
-    final state = _session.player.state;
-    final duration = state.duration;
-    final max = duration.inMilliseconds > 0
-        ? duration.inMilliseconds.toDouble()
-        : 1.0;
-    final position = (_seekValue ?? state.position.inMilliseconds.toDouble())
-        .clamp(0.0, max);
     final colors = Theme.of(context).colorScheme;
     return Stack(
       fit: StackFit.expand,
@@ -707,52 +772,12 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           right: 6,
           bottom: 52,
           height: 28,
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 4,
-              activeTrackColor: colors.primary,
-              thumbColor: colors.primary,
-              inactiveTrackColor: Colors.white.withValues(alpha: .25),
-              secondaryActiveTrackColor: Colors.white.withValues(alpha: .4),
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
-            ),
-            child: ContainedSlider(
-              slider: Slider(
-                value: position,
-                max: max,
-                secondaryTrackValue: state.buffer.inMilliseconds
-                    .toDouble()
-                    .clamp(0.0, max),
-                semanticFormatterCallback: (value) =>
-                    formatClock(Duration(milliseconds: value.round())),
-                onChangeStart: _session.ready && duration > Duration.zero
-                    ? (_) {
-                        _hideTimer?.cancel();
-                        _seekTimer?.cancel();
-                        _seekTarget = null;
-                      }
-                    : null,
-                onChanged: _session.ready && duration > Duration.zero
-                    ? (value) => setState(() => _seekValue = value)
-                    : null,
-                onChangeEnd: (value) {
-                  if (_session.ready && duration > Duration.zero) {
-                    _seekTarget = value;
-                    _seekTimer?.cancel();
-                    _seekTimer = Timer(const Duration(seconds: 2), () {
-                      if (mounted) setState(_endSeek);
-                    });
-                    unawaited(
-                      _session.seekTo(Duration(milliseconds: value.round())),
-                    );
-                  } else {
-                    setState(_endSeek);
-                  }
-                  widget.onSurface();
-                  _scheduleHide();
-                },
-              ),
+          child: RepaintBoundary(
+            child: PlaybackProgressBuilder(
+              player: _session.player,
+              active: visible,
+              preview: _seek,
+              builder: (context) => _slider(context, colors),
             ),
           ),
         ),
@@ -763,7 +788,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           height: 48,
           child: LayoutBuilder(
             builder: (context, constraints) =>
-                _toolbar(context, position, constraints.maxWidth),
+                _toolbar(context, constraints.maxWidth, visible),
           ),
         ),
         if (widget.fullscreen &&
@@ -792,6 +817,59 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     );
   }
 
+  Widget _slider(BuildContext context, ColorScheme colors) {
+    final state = _session.player.state;
+    final duration = state.duration;
+    final max = duration.inMilliseconds > 0
+        ? duration.inMilliseconds.toDouble()
+        : 1.0;
+    final position = (_seek.value ?? state.position.inMilliseconds.toDouble())
+        .clamp(0.0, max);
+    final skip = skipTrackFractions(_session.skipRange, duration);
+    return SliderTheme(
+      data: SliderTheme.of(context).copyWith(
+        trackHeight: 4,
+        activeTrackColor: colors.primary,
+        thumbColor: colors.primary,
+        inactiveTrackColor: Colors.white.withValues(alpha: .25),
+        secondaryActiveTrackColor: Colors.white.withValues(alpha: .4),
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
+        overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+        trackShape: SkipProgressTrackShape(
+          introFraction: skip.intro,
+          outroFraction: skip.outro,
+          markerColor: colors.primaryFixedDim.withValues(alpha: .72),
+        ),
+      ),
+      child: ContainedSlider(
+        slider: Slider(
+          value: position,
+          max: max,
+          secondaryTrackValue: state.buffer.inMilliseconds.toDouble().clamp(
+            0.0,
+            max,
+          ),
+          semanticFormatterCallback: (value) =>
+              formatClock(Duration(milliseconds: value.round())),
+          onChangeStart: _session.ready && duration > Duration.zero
+              ? (value) {
+                  _hideTimer?.cancel();
+                  _seek.begin(value);
+                }
+              : null,
+          onChanged: _session.ready && duration > Duration.zero
+              ? _seek.update
+              : null,
+          onChangeEnd: (value) {
+            _seek.finish(value);
+            widget.onSurface();
+            _scheduleHide();
+          },
+        ),
+      ),
+    );
+  }
+
   static const _statusStyle = TextStyle(
     color: Colors.white,
     fontSize: 13,
@@ -807,41 +885,70 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
   );
 
-  double _textWidth(String text, TextStyle style) {
+  double _textWidth(String text, TextStyle style, {bool bold = false}) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final key = (text, bold, scaler);
+    final cached = _textWidthCache[key];
+    if (cached != null) return cached;
+    if (_textWidthCache.length > 64) _textWidthCache.clear();
     final painter = TextPainter(
       text: TextSpan(
         text: text,
         style: DefaultTextStyle.of(context).style.merge(style),
       ),
       textDirection: TextDirection.ltr,
-      textScaler: MediaQuery.textScalerOf(context),
+      textScaler: scaler,
       maxLines: 1,
     )..layout();
-    final width = painter.width;
+    final width = painter.width.ceilToDouble();
     painter.dispose();
-    return width.ceilToDouble();
+    return _textWidthCache[key] = width;
   }
 
   double _textSlot(String text, {bool bold = false}) {
-    final width = _textWidth(text, _textButtonStyle(bold)) + 28;
+    final width = _textWidth(text, _textButtonStyle(bold), bold: bold) + 28;
     return width < 64 ? 64 : width;
   }
 
-  Widget _toolbar(BuildContext context, double position, double width) {
+  Widget _toolbar(BuildContext context, double width, bool visible) {
     final colors = Theme.of(context).colorScheme;
     final state = _session.player.state;
     final playing = state.playing;
     final ready = _session.ready;
     final sleeping = _session.sleepAt != null || _session.sleepAtEpisodeEnd;
-    final clock =
-        '${formatClock(Duration(milliseconds: position.round()))} / ${formatClock(state.duration)}';
+    final elapsedSample = formatClock(state.duration);
+    final clockSample = '$elapsedSample / $elapsedSample';
     final clockStyle = TextStyle(
       fontSize: 13,
       color: Colors.white.withValues(alpha: .86),
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     final speed = '${_session.speed}x';
-    var room = width - _iconSlot * 4 - 8 - _textWidth(clock, clockStyle);
+    final desktop = !widget.touch;
+    final speedWidth = _textSlot(speed, bold: true);
+    final qualityLabel = _session.formatQualityLabel(compact: desktop);
+    final qualityWidth = _textSlot(qualityLabel);
+    final canWide = desktop && !widget.fullscreen && widget.onWide != null;
+    final hasBackground = MediaControls.backgroundToggleSupported;
+    final hasMini = widget.onMiniWindow != null;
+    final hasOpacity =
+        desktop && defaultTargetPlatform == TargetPlatform.windows;
+    final clockWidth = _textWidth(clockSample, clockStyle);
+    final baseWidth = _iconSlot * (desktop ? 5 : 4) + 8;
+    final extrasWidth =
+        speedWidth +
+        qualityWidth +
+        (canWide ? _iconSlot : 0) +
+        (_session.danmakuSupported ? _iconSlot * 2 + 4 : 0) +
+        (_session.audio ? 0 : _iconSlot) +
+        _iconSlot * 2 +
+        (hasMini ? _iconSlot : 0) +
+        (hasOpacity ? _iconSlot : 0) +
+        (hasBackground ? _iconSlot : 0) +
+        (castSupported ? _iconSlot : 0);
+    final more = desktop && width < baseWidth + clockWidth + extrasWidth;
+    final clockRoom = width - baseWidth - (more ? _iconSlot : 0);
+    var room = clockRoom - clockWidth;
     bool fits(double slot) {
       if (room < slot) {
         room = 0;
@@ -851,18 +958,47 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
       return true;
     }
 
-    final showSpeed = fits(_textSlot(speed, bold: true));
-    final showQuality = fits(_textSlot(_session.qualityLabel));
-    final showWide = !widget.touch && !widget.fullscreen && fits(_iconSlot);
+    final showDesktopMini = desktop && hasMini && fits(_iconSlot);
+    final showSpeed = fits(speedWidth);
+    final showQuality = fits(qualityWidth);
+    final showWide = canWide && fits(_iconSlot);
+    final showOpacity = hasOpacity && fits(_iconSlot);
     final showDanmaku = _session.danmakuSupported && fits(_iconSlot + 4);
     final showSubtitle = _session.subtitlesAvailable && fits(_iconSlot);
-    final showVolume = !widget.touch && fits(_iconSlot);
+    final showDanmakuSettings = showDanmaku && fits(_iconSlot);
     final showFit = !_session.audio && fits(_iconSlot);
-    final showMiniWindow = widget.onMiniWindow != null && fits(_iconSlot);
+    final showSkip = fits(_iconSlot);
+    final showMiniWindow = desktop
+        ? showDesktopMini
+        : hasMini && fits(_iconSlot);
     final showSleep = fits(_iconSlot);
-    final showBackground =
-        MediaControls.backgroundToggleSupported && fits(_iconSlot);
+    final showBackground = hasBackground && fits(_iconSlot);
     final showCast = castSupported && fits(_iconSlot);
+    final danmakuLabel = _session.danmakuEnabled ? tr('关闭弹幕') : tr('打开弹幕');
+    final backgroundLabel = _session.backgroundPlayback
+        ? tr('关闭后台播放')
+        : tr('开启后台播放');
+    final portrait = _session.aspectRatio < 1;
+    final wideLabel = portrait
+        ? (widget.wide ? tr('退出竖屏适配') : tr('适配竖屏'))
+        : (widget.wide ? tr('退出宽屏') : tr('宽屏'));
+    final fitLabel = tr('画面比例 · {0}', [_session.videoFit.label]);
+    final skipLabel = tr('跳过片头片尾 · {0}', [
+      skipRangeSummary(_session.skipRange),
+    ]);
+    void toggleDanmaku() => unawaited(_change(_session.toggleDanmaku));
+    void toggleBackground() => unawaited(
+      _change(() async {
+        final next = !_session.backgroundPlayback;
+        await _session.setBackgroundPlayback(next);
+        widget.onSay(next ? tr('已开启后台播放') : tr('已关闭后台播放'));
+      }),
+    );
+    void cast() {
+      _close();
+      unawaited(startCast(context, _session));
+    }
+
     return Row(
       children: [
         _icon(
@@ -876,6 +1012,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           ready ? _session.togglePlayback : null,
           size: 48,
           iconSize: 30,
+          animated: true,
         ),
         _icon(
           Icons.skip_next_rounded,
@@ -883,24 +1020,49 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
           _session.hasNext ? () => unawaited(_session.next()) : null,
         ),
         const SizedBox(width: 8),
-        Text(clock, maxLines: 1, style: clockStyle),
+        if (clockRoom >= _textWidth(elapsedSample, clockStyle))
+          PlaybackProgressBuilder(
+            player: _session.player,
+            active: visible,
+            preview: _seek,
+            listenBuffer: false,
+            builder: (context) {
+              final current = _session.player.state;
+              final position = _seek.position ?? current.position;
+              final elapsed = formatClock(position);
+              final full = '$elapsed / ${formatClock(current.duration)}';
+              return Text(
+                clockRoom >= clockWidth ? full : elapsed,
+                semanticsLabel: full,
+                maxLines: 1,
+                style: clockStyle,
+              );
+            },
+          ),
         if (showDanmaku) ...[
           const SizedBox(width: 4),
           _icon(
             _session.danmakuEnabled
                 ? Icons.subtitles_rounded
                 : Icons.subtitles_off_rounded,
-            _session.danmakuEnabled ? tr('关闭弹幕') : tr('打开弹幕'),
-            () => _change(_session.toggleDanmaku),
+            danmakuLabel,
+            toggleDanmaku,
             color: _session.danmakuEnabled ? colors.primary : null,
+            animated: true,
           ),
+          if (showDanmakuSettings)
+            _icon(
+              Icons.tune_rounded,
+              tr('弹幕设置'),
+              () => unawaited(_openDanmakuSettings()),
+            ),
         ],
         const Spacer(),
         if (showQuality)
           _popupTarget(
             _Popup.quality,
             _text(
-              _session.qualityLabel,
+              qualityLabel,
               tr('清晰度'),
               ready && !_session.local ? () => _open(_Popup.quality) : null,
             ),
@@ -934,9 +1096,19 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
             _Popup.fit,
             _icon(
               Icons.aspect_ratio_rounded,
-              tr('画面比例 · {0}', [_session.videoFit.label]),
+              fitLabel,
               () => _open(_Popup.fit),
               color: _session.videoFit == VideoFit.auto ? null : colors.primary,
+            ),
+          ),
+        if (showSkip)
+          _popupTarget(
+            _Popup.skip,
+            _icon(
+              Icons.double_arrow_rounded,
+              skipLabel,
+              () => _open(_Popup.skip),
+              color: _session.skipRange.enabled ? colors.primary : null,
             ),
           ),
         if (showSleep)
@@ -947,6 +1119,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               sleepTimerLabel(_session),
               () => _open(_Popup.sleep),
               color: sleeping ? colors.primary : null,
+              animated: true,
             ),
           ),
         if (showBackground)
@@ -954,17 +1127,12 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
             _session.backgroundPlayback
                 ? Icons.headphones_rounded
                 : Icons.headphones_outlined,
-            _session.backgroundPlayback ? tr('关闭后台播放') : tr('开启后台播放'),
-            () => unawaited(
-              _change(() async {
-                final next = !_session.backgroundPlayback;
-                await _session.setBackgroundPlayback(next);
-                widget.onSay(next ? tr('已开启后台播放') : tr('已关闭后台播放'));
-              }),
-            ),
+            backgroundLabel,
+            toggleBackground,
             color: _session.backgroundPlayback ? colors.primary : null,
+            animated: true,
           ),
-        if (showVolume)
+        if (desktop)
           _popupTarget(
             _Popup.volume,
             _icon(
@@ -973,7 +1141,13 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                   : Icons.volume_up_rounded,
               state.volume == 0 ? tr('取消静音') : tr('静音'),
               () => _session.toggleMute(),
+              animated: true,
             ),
+          ),
+        if (showOpacity)
+          _popupTarget(
+            _Popup.opacity,
+            _icon(Icons.opacity_rounded, tr('窗口不透明度'), _openOpacity),
           ),
         if (showMiniWindow)
           _icon(
@@ -981,15 +1155,49 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
             tr('画中画'),
             widget.onMiniWindow,
           ),
-        if (showCast)
-          _icon(Icons.cast_rounded, tr('投屏'), () {
-            _close();
-            unawaited(startCast(context, _session));
-          }),
+        if (showCast) _icon(Icons.cast_rounded, tr('投屏'), cast),
+        if (more)
+          _moreButton([
+            if (!showQuality)
+              (
+                tr('清晰度'),
+                ready && !_session.local ? () => _open(_Popup.quality) : null,
+                _Popup.quality,
+              ),
+            if (!showSpeed)
+              (
+                tr('倍速'),
+                ready ? () => _open(_Popup.speed) : null,
+                _Popup.speed,
+              ),
+            if (!showDanmaku && _session.danmakuSupported)
+              (danmakuLabel, toggleDanmaku, null),
+            if (!showDanmakuSettings && _session.danmakuSupported)
+              (tr('弹幕设置'), _openDanmakuSettings, null),
+            if (!showFit && !_session.audio)
+              (fitLabel, () => _open(_Popup.fit), _Popup.fit),
+            if (!showSkip) (skipLabel, () => _open(_Popup.skip), _Popup.skip),
+            if (!showSleep)
+              (
+                sleepTimerLabel(_session),
+                () => _open(_Popup.sleep),
+                _Popup.sleep,
+              ),
+            if (!showBackground && hasBackground)
+              (backgroundLabel, toggleBackground, null),
+            if (!showOpacity && hasOpacity)
+              (tr('窗口不透明度'), () => _open(_Popup.opacity), _Popup.opacity),
+            if (!showMiniWindow && hasMini)
+              (tr('画中画'), widget.onMiniWindow, null),
+            if (!showCast && castSupported) (tr('投屏'), cast, null),
+            if (!showWide && canWide) (wideLabel, widget.onWide, null),
+          ]),
         if (showWide)
           _icon(
-            Icons.width_wide_rounded,
-            widget.wide ? tr('退出宽屏') : tr('宽屏'),
+            portrait
+                ? Icons.stay_current_portrait_rounded
+                : Icons.width_wide_rounded,
+            wideLabel,
             widget.onWide,
             color: widget.wide ? colors.primary : null,
           ),
@@ -999,18 +1207,86 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
               : Icons.fullscreen_rounded,
           widget.fullscreen ? tr('退出全屏') : tr('全屏'),
           widget.onFullscreen,
+          animated: true,
         ),
       ],
     );
   }
 
+  Widget _moreButton(List<(String, VoidCallback?, _Popup?)> actions) {
+    Widget button = Builder(
+      builder: (context) => _icon(Icons.more_horiz_rounded, tr('更多'), () async {
+        _moreOpen = true;
+        _close();
+        final action = await showAnchoredPanel<VoidCallback>(
+          context: context,
+          width: 256,
+          theme: playerTheme(context),
+          menu: true,
+          builder: (_) => SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (label, action, popup) in actions)
+                  PopupMenuItem<VoidCallback>(
+                    value: action,
+                    enabled: action != null,
+                    height: 38,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            label,
+                            style: const TextStyle(fontSize: 14),
+                          ),
+                        ),
+                        if (popup != null)
+                          const Icon(Icons.chevron_right_rounded, size: 17),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+        if (!mounted) return;
+        _moreOpen = false;
+        widget.onSurface();
+        _scheduleHide();
+        if (context.mounted) action?.call();
+      }),
+    );
+    for (final (_, _, popup) in actions) {
+      if (popup != null) {
+        button = CompositedTransformTarget(link: _links[popup]!, child: button);
+      }
+    }
+    return button;
+  }
+
+  void _popupExit(_Popup popup) {
+    if (popup == _Popup.opacity) _overOpacity = false;
+    _closeLater(popup);
+  }
+
   Widget _popupTarget(_Popup popup, Widget child) {
-    final enabled = popup != _Popup.quality || !_session.local;
+    final enabled =
+        popup == _Popup.opacity ||
+        (_session.ready && (popup != _Popup.quality || !_session.local));
     return CompositedTransformTarget(
       link: _links[popup]!,
       child: MouseRegion(
-        onEnter: enabled && _session.ready ? (_) => _open(popup) : null,
-        onExit: (_) => _closeLater(),
+        onEnter: enabled
+            ? (event) {
+                if (event.kind == PointerDeviceKind.mouse) {
+                  if (popup == _Popup.opacity) _overOpacity = true;
+                  _open(popup, hover: true);
+                }
+              }
+            : null,
+        onExit: (_) => _popupExit(popup),
         child: child,
       ),
     );
@@ -1023,56 +1299,119 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     double size = 44,
     double iconSize = 24,
     Color? color,
-  }) => Semantics(
-    label: label,
-    button: true,
-    excludeSemantics: true,
-    child: _HoverScale(
-      enabled: onPressed != null,
-      child: IconButton(
-        onPressed: onPressed,
-        icon: ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon))),
-        iconSize: iconSize,
-        color: color ?? Colors.white,
-        disabledColor: Colors.white.withValues(alpha: .36),
-        style: IconButton.styleFrom(
-          fixedSize: Size.square(size),
-          overlayColor: Colors.transparent,
-        ),
+    bool animated = false,
+  }) {
+    final button = IconButton(
+      tooltip: widget.touch ? null : label,
+      onPressed: onPressed,
+      icon: animated
+          ? ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon)))
+          : Icon(icon),
+      iconSize: iconSize,
+      color: color ?? Colors.white,
+      disabledColor: Colors.white.withValues(alpha: .36),
+      style: IconButton.styleFrom(
+        fixedSize: Size.square(size),
+        overlayColor: widget.touch ? Colors.transparent : Colors.white,
+        splashFactory: widget.touch ? null : NoSplash.splashFactory,
       ),
-    ),
-  );
+    );
+    return Semantics(
+      label: label,
+      button: true,
+      excludeSemantics: true,
+      onTap: onPressed,
+      enabled: onPressed != null,
+      child: widget.touch
+          ? button
+          : _HoverScale(enabled: onPressed != null, child: button),
+    );
+  }
 
   Widget _text(
     String text,
     String label,
     VoidCallback? onPressed, {
     bool bold = false,
-  }) => Semantics(
-    label: label,
-    button: true,
-    child: _HoverScale(
-      enabled: onPressed != null,
-      child: TextButton(
-        onPressed: onPressed,
-        style: TextButton.styleFrom(
-          fixedSize: const Size.fromHeight(40),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          foregroundColor: Colors.white,
-          disabledForegroundColor: Colors.white.withValues(alpha: .6),
-          overlayColor: Colors.transparent,
-          textStyle: _textButtonStyle(bold),
-        ),
-        child: Text(text),
+  }) {
+    final button = TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        fixedSize: const Size.fromHeight(40),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        foregroundColor: Colors.white,
+        disabledForegroundColor: Colors.white.withValues(alpha: .6),
+        overlayColor: widget.touch ? Colors.transparent : Colors.white,
+        splashFactory: widget.touch ? null : NoSplash.splashFactory,
+        textStyle: _textButtonStyle(bold),
       ),
-    ),
-  );
+      child: Text(text),
+    );
+    return Semantics(
+      label: label,
+      button: true,
+      child: widget.touch
+          ? button
+          : _HoverScale(enabled: onPressed != null, child: button),
+    );
+  }
+
+  Widget _popupLayer(BuildContext context, _Popup anchor, bool active) {
+    final verticalSlider = anchor == _Popup.volume || anchor == _Popup.opacity;
+    final right = anchor == _Popup.skip || (!widget.touch && !verticalSlider);
+    return LayoutBuilder(
+      builder: (context, constraints) => Align(
+        alignment: Alignment.topLeft,
+        child: CompositedTransformFollower(
+          link: _links[anchor]!,
+          showWhenUnlinked: false,
+          targetAnchor: right ? Alignment.topRight : Alignment.topCenter,
+          followerAnchor: right
+              ? Alignment.bottomRight
+              : Alignment.bottomCenter,
+          offset: const Offset(0, -6),
+          child: FadePresence(
+            scaleFrom: .92,
+            alignment: Alignment.bottomCenter,
+            child: !active
+                ? null
+                : MouseRegion(
+                    onEnter: (_) {
+                      if (anchor == _Popup.opacity) _overOpacity = true;
+                      _closeTimer?.cancel();
+                    },
+                    onExit: (_) => _popupExit(anchor),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: (constraints.maxHeight - 74).clamp(
+                          0.0,
+                          double.infinity,
+                        ),
+                      ),
+                      child: _popupBody(context, anchor),
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _popupBody(BuildContext context, _Popup popup) {
     final body = switch (popup) {
       _Popup.volume => _volume(context),
+      _Popup.opacity => WindowOpacitySlider(
+        onDragging: (dragging) {
+          _draggingOpacity = dragging;
+          if (dragging) {
+            _closeTimer?.cancel();
+          } else if (!_overOpacity) {
+            _closeLater(_Popup.opacity);
+          }
+        },
+      ),
       _Popup.speed => _options<double>(
-        values: playbackSpeeds.reversed.toList(),
+        values: playbackSpeedOptions(_session.speed).reversed.toList(),
         selected: _session.speed,
         label: (value) => '${value}x',
         onSelected: (value) => _change(() => _session.setSpeed(value)),
@@ -1089,6 +1428,81 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
         label: (value) => value.label,
         onSelected: (value) => _change(() => _session.setVideoFit(value)),
       ),
+      _Popup.skip => () {
+        final dark = playerTheme(context);
+        final maxHeight = (MediaQuery.sizeOf(context).height - 120).clamp(
+          180.0,
+          440.0,
+        );
+        return Theme(
+          data: dark,
+          child: DefaultTextStyle.merge(
+            style: TextStyle(color: dark.colorScheme.onSurface),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: 316, maxHeight: maxHeight),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(6),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 8,
+                  children: [
+                    if (widget.touch)
+                      Row(
+                        spacing: 6,
+                        children: [
+                          const Icon(
+                            Icons.double_arrow_rounded,
+                            size: 16,
+                            color: Colors.white,
+                          ),
+                          Expanded(
+                            child: Text(
+                              tr('跳过片头片尾'),
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                          if (_session.skipRange.enabled)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: dark.colorScheme.primary.withValues(
+                                  alpha: .2,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                tr('已开启'),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: dark.colorScheme.primary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    SkipSettingsPanel(
+                      session: _session,
+                      onFailure: _saveFailed,
+                      overlay: true,
+                      desktopMenu: !widget.touch,
+                      onFeedback: widget.onSay,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }(),
       _Popup.sleep => _options<SleepChoice>(
         values: sleepChoices,
         selected: sleepChoices.firstWhere(
@@ -1109,7 +1523,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     };
     return Material(
       color: const Color(0xE0141414),
-      borderRadius: BorderRadius.circular(12),
+      shape: smoothShape(12),
       child: Padding(padding: const EdgeInsets.all(6), child: body),
     );
   }
@@ -1121,34 +1535,39 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
     required void Function(T) onSelected,
   }) {
     final colors = Theme.of(context).colorScheme;
-    return IntrinsicWidth(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final value in values)
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              hoverColor: Colors.white.withValues(alpha: .14),
-              onTap: () => onSelected(value),
-              child: Container(
-                height: 36,
-                constraints: const BoxConstraints(minWidth: 72),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                alignment: Alignment.center,
-                child: Text(
-                  label(value),
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: value == selected
-                        ? FontWeight.w700
-                        : FontWeight.w500,
-                    color: value == selected ? colors.primary : Colors.white,
+    return SingleChildScrollView(
+      primary: false,
+      child: IntrinsicWidth(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final value in values)
+              InkWell(
+                customBorder: smoothShape(8),
+                hoverColor: Colors.white.withValues(alpha: .14),
+                onTap: () => onSelected(value),
+                child: Container(
+                  constraints: const BoxConstraints(
+                    minWidth: 72,
+                    minHeight: 36,
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  alignment: Alignment.center,
+                  child: Text(
+                    label(value),
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: value == selected
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                      color: value == selected ? colors.primary : Colors.white,
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1224,11 +1643,11 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
                             horizontal: 16,
                             vertical: 10,
                           ),
-                    decoration: BoxDecoration(
+                    decoration: ShapeDecoration(
                       color: Colors.black.withValues(
                         alpha: boosting ? .6 : .72,
                       ),
-                      borderRadius: BorderRadius.circular(boosting ? 10 : 12),
+                      shape: smoothShape(boosting ? 10 : 12),
                     ),
                     child: Text(
                       text,
@@ -1253,7 +1672,7 @@ class _PlayerSurfaceState extends State<PlayerSurface> {
       alignment: Alignment.topCenter,
       child: Material(
         color: const Color(0xE6322424),
-        borderRadius: BorderRadius.circular(10),
+        shape: smoothShape(10),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
           child: Row(
@@ -1285,12 +1704,14 @@ class PlaybackProgressBuilder extends StatefulWidget {
     this.active = true,
     this.listenBuffer = true,
     this.minInterval = Duration.zero,
+    this.preview,
   });
   final Player player;
   final WidgetBuilder builder;
   final bool active;
   final bool listenBuffer;
   final Duration minInterval;
+  final PlaybackSeekPreview? preview;
 
   @override
   State<PlaybackProgressBuilder> createState() =>
@@ -1300,6 +1721,8 @@ class PlaybackProgressBuilder extends StatefulWidget {
 class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   final List<StreamSubscription<Duration>> _subscriptions = [];
   final Stopwatch _throttle = Stopwatch();
+  Timer? _pendingRefresh;
+  AndroidExoPlayer? _highFreqTarget;
 
   @override
   void initState() {
@@ -1312,12 +1735,9 @@ class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.player, widget.player) ||
         oldWidget.active != widget.active ||
-        oldWidget.listenBuffer != widget.listenBuffer) {
+        oldWidget.listenBuffer != widget.listenBuffer ||
+        oldWidget.minInterval != widget.minInterval) {
       _listen();
-    } else if (oldWidget.minInterval != widget.minInterval) {
-      _throttle
-        ..stop()
-        ..reset();
     }
   }
 
@@ -1330,21 +1750,37 @@ class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   void _listen() {
     _cancel();
     if (!widget.active) return;
+    if (widget.minInterval < const Duration(seconds: 1)) {
+      final platform = widget.player.platform;
+      if (platform is AndroidExoPlayer) {
+        _highFreqTarget = platform;
+        platform.addProgressConsumer();
+      }
+    }
     final stream = widget.player.stream;
-    final streams = [
-      stream.position,
-      if (widget.listenBuffer) stream.buffer,
-    ];
+    final streams = [stream.position, if (widget.listenBuffer) stream.buffer];
     for (final changes in streams) {
       _subscriptions.add(changes.listen(_onProgress));
     }
   }
 
   void _onProgress(Duration _) {
-    if (!mounted) return;
+    if (!mounted || !widget.active || _pendingRefresh != null) return;
     final interval = widget.minInterval;
-    if (interval > Duration.zero) {
-      if (_throttle.isRunning && _throttle.elapsed < interval) return;
+    if (_throttle.isRunning) {
+      final remaining = interval - _throttle.elapsed;
+      if (remaining > Duration.zero) {
+        _pendingRefresh = Timer(remaining, _refreshProgress);
+        return;
+      }
+    }
+    _refreshProgress();
+  }
+
+  void _refreshProgress() {
+    _pendingRefresh = null;
+    if (!mounted || !widget.active) return;
+    if (widget.minInterval > Duration.zero) {
       _throttle
         ..reset()
         ..start();
@@ -1353,6 +1789,13 @@ class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   }
 
   void _cancel() {
+    _pendingRefresh?.cancel();
+    _pendingRefresh = null;
+    final target = _highFreqTarget;
+    if (target != null) {
+      _highFreqTarget = null;
+      target.removeProgressConsumer();
+    }
     _throttle
       ..stop()
       ..reset();
@@ -1363,7 +1806,14 @@ class _PlaybackProgressBuilderState extends State<PlaybackProgressBuilder> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.builder(context);
+  Widget build(BuildContext context) {
+    final preview = widget.preview;
+    if (preview == null || !widget.active) return widget.builder(context);
+    return ListenableBuilder(
+      listenable: preview,
+      builder: (context, _) => widget.builder(context),
+    );
+  }
 }
 
 class PlaybackLoading extends StatelessWidget {
@@ -1504,35 +1954,9 @@ class _HoverScaleState extends State<_HoverScale> {
     onEnter: (_) => setState(() => _hovered = true),
     onExit: (_) => setState(() => _hovered = false),
     child: AnimatedScale(
-      scale: _hovered && widget.enabled ? 1.15 : 1,
-      duration: const Duration(milliseconds: 120),
+      scale: _hovered && widget.enabled ? 1.06 : 1,
+      duration: Motion.of(context, const Duration(milliseconds: 120)),
       child: widget.child,
     ),
   );
-}
-
-class _PopupEnter extends StatelessWidget {
-  const _PopupEnter({super.key, required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final duration = Motion.of(context, Motion.short);
-    if (duration == Duration.zero) return child;
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: 1),
-      duration: duration,
-      curve: Motion.enter,
-      builder: (context, t, child) => Opacity(
-        opacity: t,
-        child: Transform.scale(
-          scale: .9 + .1 * t,
-          alignment: Alignment.bottomCenter,
-          child: child,
-        ),
-      ),
-      child: child,
-    );
-  }
 }

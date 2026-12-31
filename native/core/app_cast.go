@@ -379,7 +379,7 @@ func (engine *nativeEngine) castPlay(ctx context.Context, input nativeInput) (an
 			// L1 Widevine 密钥不出 TEE：密文流给接收端也无法解码，明确引导到解码后投屏。
 			return nil, errors.New("该片源受 Widevine L1 保护，内容密钥不出 TEE；请在 Android 端开启「解码后投屏」后再投屏")
 		}
-		local, token = stream.nativeOpen(SourceFromDramaID(input.Drama.ID), *media)
+		local, token = stream.openEpisode(SourceFromDramaID(input.Drama.ID), videoEpisode(task), *media)
 		// 去掉「DRM 禁止投屏」的限制：只要媒体带明文内容密钥（cencKey 或
 		// DRM.ContentKeys），投屏地址就输出解密后的明文流，接收端无需 DRM 能力。
 		if len(media.CENCKey) > 0 || media.DRM.HasClearKey() {

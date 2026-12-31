@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show lerpDouble;
+import 'dart:ui' show PointerDeviceKind, lerpDouble;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../app_scope.dart';
+import '../theme/app_theme.dart';
 
 bool focusVisible(bool focused) =>
     focused &&
@@ -91,15 +93,26 @@ class FocusOutlineScrollBehavior extends MaterialScrollBehavior {
   const FocusOutlineScrollBehavior();
 
   @override
+  Set<PointerDeviceKind> get dragDevices =>
+      defaultTargetPlatform == TargetPlatform.android
+      ? {...super.dragDevices, PointerDeviceKind.mouse}
+      : super.dragDevices;
+
+  @override
   Widget buildOverscrollIndicator(
     BuildContext context,
     Widget child,
     ScrollableDetails details,
   ) {
     final indicator = super.buildOverscrollIndicator(context, child, details);
-    return axisDirectionToAxis(details.direction) == Axis.vertical
-        ? FocusOutlineLayer(child: indicator)
-        : indicator;
+    if (axisDirectionToAxis(details.direction) != Axis.vertical) {
+      return indicator;
+    }
+    final television =
+        context.getInheritedWidgetOfExactType<AppScope>()?.television ?? false;
+    if (television) return FocusOutlineLayer(child: indicator);
+    if (!desktopPlatform) return indicator;
+    return MetaData(metaData: details.controller, child: indicator);
   }
 }
 
@@ -161,6 +174,28 @@ class _FocusOutlineLayerState extends State<FocusOutlineLayer> {
   );
 }
 
+void _drawOutline(
+  Canvas canvas,
+  Rect rect,
+  double radius,
+  double stroke,
+  Color color,
+) {
+  final paint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = stroke
+    ..color = color;
+  final corner = Radius.circular(radius);
+  if (radius >= rect.shortestSide / 2) {
+    canvas.drawRRect(RRect.fromRectAndRadius(rect, corner), paint);
+  } else {
+    canvas.drawRSuperellipse(
+      RSuperellipse.fromRectAndRadius(rect, corner),
+      paint,
+    );
+  }
+}
+
 class _OutlinePainter extends CustomPainter {
   _OutlinePainter(this.outline)
     : super(repaint: Listenable.merge([_outlineLayout, _outlineMoving]));
@@ -171,15 +206,12 @@ class _OutlinePainter extends CustomPainter {
     final leader = outline.link.leaderSize;
     if (leader == null || _outlineMoving.value) return;
     final inset = outline.spread - 1.5;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        (Offset.zero & leader).inflate(inset),
-        Radius.circular(outline.radius + inset),
-      ),
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 3
-        ..color = outline.color,
+    _drawOutline(
+      canvas,
+      (Offset.zero & leader).inflate(inset),
+      outline.radius + inset,
+      3,
+      outline.color,
     );
   }
 
@@ -308,17 +340,10 @@ class _MotionPainter extends CustomPainter {
     if (!motion._motion.isAnimating) return;
     final ring = motion._current();
     if (ring == null) return;
-    canvas
-      ..save()
-      ..clipRect(ring.clip)
-      ..drawRRect(
-        RRect.fromRectAndRadius(ring.rect, Radius.circular(ring.radius)),
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = ring.stroke
-          ..color = ring.color,
-      )
-      ..restore();
+    canvas.save();
+    canvas.clipRect(ring.clip);
+    _drawOutline(canvas, ring.rect, ring.radius, ring.stroke, ring.color);
+    canvas.restore();
   }
 
   @override
@@ -359,14 +384,15 @@ class FocusOutline extends StatefulWidget {
 }
 
 class _FocusOutlineState extends State<FocusOutline> {
-  final _link = LayerLink();
-  final _child = GlobalKey();
+  LayerLink? _link;
+  GlobalKey? _child;
   _Outline? _outline;
   ValueNotifier<_Outline?>? _shown;
   BuildContext? _area;
   ModalRoute<Object?>? _route;
   Color _color = Colors.transparent;
   bool _active = true;
+  bool _published = false;
 
   @override
   void activate() {
@@ -380,31 +406,35 @@ class _FocusOutlineState extends State<FocusOutline> {
     super.deactivate();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void _ensureTracking(BuildContext context) {
     final scope = context.dependOnInheritedWidgetOfExactType<_OutlineScope>();
     _shown = scope?.shown;
     _area = scope?.area;
     _route = ModalRoute.of(context);
+    _link ??= LayerLink();
+    _child ??= GlobalKey();
   }
 
   @override
   void dispose() {
-    _outline = null;
-    _publish();
+    if (_published) {
+      _outline = null;
+      _publish();
+    }
     super.dispose();
   }
 
   void _publish() {
     final shown = _shown;
-    if (shown == null) return;
+    final link = _link;
+    if (shown == null || link == null) return;
+    _published = _outline != null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_outline case final outline? when mounted) {
         shown.value = outline;
         _focusedOutline.value = this;
       } else {
-        if (shown.value?.link == _link) shown.value = null;
+        if (shown.value?.link == link) shown.value = null;
         if (_focusedOutline.value == this) _focusedOutline.value = null;
       }
     });
@@ -412,7 +442,7 @@ class _FocusOutlineState extends State<FocusOutline> {
 
   _Ring? _ring(RenderBox root) {
     if (!mounted || !_active) return null;
-    final box = _child.currentContext?.findRenderObject();
+    final box = _child?.currentContext?.findRenderObject();
     final area = _area?.findRenderObject();
     if (box is! RenderBox ||
         area is! RenderBox ||
@@ -440,13 +470,20 @@ class _FocusOutlineState extends State<FocusOutline> {
 
   @override
   Widget build(BuildContext context) {
+    final television = AppScope.of(context).television;
+    if (!television) {
+      if (_outline != null) {
+        _outline = null;
+        _publish();
+      }
+      return widget.child;
+    }
+    _ensureTracking(context);
     final colors = Theme.of(context).colorScheme;
-    _color = AppScope.of(context).television
-        ? colors.onSurface
-        : colors.primary;
+    _color = colors.onSurface;
     final _Outline? outline = widget.visible
         ? (
-            link: _link,
+            link: _link!,
             radius: widget.radius,
             spread: widget.offset + 3,
             color: _color,
@@ -456,10 +493,10 @@ class _FocusOutlineState extends State<FocusOutline> {
       _outline = outline;
       _publish();
     }
-    final child = KeyedSubtree(key: _child, child: widget.child);
+    final child = KeyedSubtree(key: _child!, child: widget.child);
     return widget.visible
         ? CompositedTransformTarget(
-            link: _link,
+            link: _link!,
             child: _LayoutProbe(child: child),
           )
         : child;
@@ -469,7 +506,7 @@ class _FocusOutlineState extends State<FocusOutline> {
 class FocusRing extends StatefulWidget {
   const FocusRing({
     super.key,
-    required this.radius,
+    this.radius = AppRadius.control,
     required this.child,
     this.offset = 3,
     this.scale = 1.06,
@@ -488,21 +525,29 @@ class _FocusRingState extends State<FocusRing> {
 
   @override
   Widget build(BuildContext context) {
+    final television = AppScope.of(context).television;
+    if (!television) {
+      _focused = false;
+      return widget.child;
+    }
     final visible = focusVisible(_focused);
+    final child = AnimatedScale(
+      scale: visible ? widget.scale : 1,
+      duration: const Duration(milliseconds: 120),
+      child: FocusOutline(
+        visible: visible,
+        radius: widget.radius,
+        offset: widget.offset,
+        child: widget.child,
+      ),
+    );
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,
-      onFocusChange: (focused) => setState(() => _focused = focused),
-      child: AnimatedScale(
-        scale: visible && AppScope.of(context).television ? widget.scale : 1,
-        duration: const Duration(milliseconds: 120),
-        child: FocusOutline(
-          visible: visible,
-          radius: widget.radius,
-          offset: widget.offset,
-          child: widget.child,
-        ),
-      ),
+      onFocusChange: (focused) {
+        if (_focused != focused) setState(() => _focused = focused);
+      },
+      child: child,
     );
   }
 }

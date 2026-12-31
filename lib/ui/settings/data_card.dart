@@ -6,15 +6,15 @@ import '../../app_language.dart';
 import '../../local_store.dart';
 import '../app_scope.dart';
 import '../users/password_dialog.dart';
-import '../widgets/focus_ring.dart';
+import '../widgets/destructive_confirmation.dart';
 import '../widgets/group_card.dart';
 import 'settings_rows.dart';
 import 'storage_view.dart';
 
 class DataCard extends StatefulWidget {
-  const DataCard({super.key, required this.store, required this.onCleared});
+  const DataCard({super.key, required this.store, this.onCleared});
   final LocalStore store;
-  final VoidCallback onCleared;
+  final VoidCallback? onCleared;
 
   @override
   State<DataCard> createState() => _DataCardState();
@@ -49,40 +49,18 @@ class _DataCardState extends State<DataCard> {
     });
     if (!mounted) return;
     setState(() => _clearing = false);
-    widget.onCleared();
+    widget.onCleared?.call();
     await _measure();
   }
 
   Future<void> _deleteAll() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(tr('删除全部数据？')),
-        content: Text(
-          tr('将删除所有用户、追剧、观看记录、设置、已安装模块、缓存和已下载的视频，无法恢复。已导出到相册的视频保留。完成后应用会退出。'),
-        ),
-        actions: [
-          FocusRing(
-            radius: 20,
-            child: TextButton(
-              autofocus: true,
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(tr('取消')),
-            ),
-          ),
-          FocusRing(
-            radius: 20,
-            child: FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.error,
-                foregroundColor: Theme.of(context).colorScheme.onError,
-              ),
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(tr('删除')),
-            ),
-          ),
-        ],
+    final confirmed = await showDestructiveConfirmation(
+      context,
+      title: tr('删除全部数据？'),
+      message: tr(
+        '将删除所有用户、追剧、观看记录、设置、已安装模块、缓存和已下载的视频，无法恢复。已导出到相册的视频保留。完成后应用会退出。',
       ),
+      action: tr('删除'),
     );
     if (confirmed != true || !mounted) return;
     final store = widget.store;
@@ -163,16 +141,16 @@ class _DataCardState extends State<DataCard> {
       children: [
         SettingsTile(
           title: tr('清理缓存'),
-          subtitle: [
-            if (bytes != null) tr('已用 {0}', [storageSize(bytes)]),
-            tr('海报、目录和榜单会重新加载'),
-          ].join(' · '),
+          subtitle: bytes != null ? tr('已用 {0}', [storageSize(bytes)]) : null,
           enabled: !_clearing,
           onTap: _clearCache,
         ),
         SettingsTile(
           title: tr('删除全部数据'),
-          subtitle: admin ? tr('删除用户、记录、设置、模块、缓存和已下载的视频，完成后退出应用') : tr('需要管理员'),
+          titleColor: AppScope.formFactorOf(context) == FormFactor.window
+              ? Theme.of(context).colorScheme.error
+              : null,
+          subtitle: admin ? tr('清空所有数据后退出应用') : tr('需要管理员'),
           enabled: admin,
           onTap: _deleteAll,
         ),

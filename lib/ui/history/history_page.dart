@@ -1,6 +1,10 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../app_language.dart';
+import '../../catalog_sort.dart';
+import '../../header_preferences.dart';
 import '../../local_store.dart';
 import '../../models.dart';
 import '../../source_modules.dart';
@@ -8,11 +12,14 @@ import '../../watch_history.dart';
 import '../app_scope.dart';
 import '../detail/detail_page.dart';
 import '../settings/settings_rows.dart';
-import '../shell/app_shell.dart';
 import '../theme/motion.dart';
+import '../widgets/desktop_page_header.dart';
+import '../widgets/destructive_confirmation.dart';
 import '../widgets/drama_grid.dart';
 import '../widgets/drama_tile.dart';
 import '../widgets/focus_ring.dart';
+import '../widgets/frosted_header.dart';
+import '../widgets/motion/list_motion.dart';
 import '../widgets/motion/motion_widgets.dart';
 import '../widgets/page_header.dart';
 import '../widgets/search_field.dart';
@@ -37,12 +44,32 @@ class HistoryPage extends StatefulWidget {
 
 class _HistoryPageState extends State<HistoryPage> {
   final _query = TextEditingController();
+  final _titleIndex = TitleSearchIndex<WatchEntry>(
+    (history) => history.map((entry) => entry.drama.title),
+  );
   final _firstPoster = FocusNode();
   final _editButton = FocusNode();
   final _searchField = FocusNode();
-  final _entered = <Object>{};
+  final _sectionColumns = <GridColumnsRef>[];
   var _source = '';
+
+  GridColumnsRef _columnsFor(int section) {
+    while (_sectionColumns.length <= section) {
+      _sectionColumns.add(GridColumnsRef());
+    }
+    return _sectionColumns[section];
+  }
+
   Set<String>? _selection;
+  late Listenable _listenable = Listenable.merge([widget.store, _query]);
+
+  @override
+  void didUpdateWidget(HistoryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      _listenable = Listenable.merge([widget.store, _query]);
+    }
+  }
 
   @override
   void initState() {
@@ -59,17 +86,12 @@ class _HistoryPageState extends State<HistoryPage> {
     super.dispose();
   }
 
-  void _keepFocus(FocusNode target, [FocusNode? fallback]) =>
+  void _keepFocus(FocusNode target) =>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !AppScope.of(context).television) return;
         final focused = FocusManager.instance.primaryFocus;
         if (focused != null && focused is! FocusScopeNode) return;
-        for (final node in [target, ?fallback]) {
-          if (node.context?.mounted ?? false) {
-            revealFocus(node);
-            return;
-          }
-        }
+        if (target.context?.mounted ?? false) revealFocus(target);
       });
 
   void _startEditing() {
@@ -88,61 +110,52 @@ class _HistoryPageState extends State<HistoryPage> {
     _selection = selection;
   });
 
-  Future<void> _remove(Set<String> ids, {required bool clear}) async {
+  Future<void> _remove(
+    _View view,
+    Set<String> ids, {
+    required bool clear,
+  }) async {
     if (ids.isEmpty) return;
-    final colors = Theme.of(context).colorScheme;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(clear ? tr('清空观看记录？') : tr('删除 {0} 条观看记录？', [ids.length])),
-        content: Text(
-          clear
-              ? tr('将删除当前列出的 {0} 条观看记录，追剧不受影响。', [ids.length])
-              : tr('追剧不受影响。'),
-        ),
-        actions: [
-          FocusRing(
-            radius: 20,
-            child: TextButton(
-              autofocus: true,
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(tr('取消')),
-            ),
-          ),
-          FocusRing(
-            radius: 20,
-            child: FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: colors.error,
-                foregroundColor: colors.onError,
-              ),
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(clear ? tr('清空') : tr('删除')),
-            ),
-          ),
-        ],
-      ),
+    final title = clear ? tr('清空观看记录？') : tr('删除 {0} 条观看记录？', [ids.length]);
+    final message = clear
+        ? tr('将删除当前列出的 {0} 条观看记录，追剧不受影响。', [ids.length])
+        : tr('追剧不受影响。');
+    final action = clear ? tr('清空') : tr('删除');
+    final confirmed = await showDestructiveConfirmation(
+      context,
+      title: title,
+      message: message,
+      action: action,
     );
     if (confirmed != true || !mounted) return;
     await saveSetting(context, () => widget.store.removeHistory(ids));
     if (!mounted) return;
     setState(() => _selection = null);
-    _keepFocus(_firstPoster, _searchField);
+    restoreListFocus(
+      context,
+      this,
+      view.shown.map((entry) => entry.drama.id),
+      ids,
+      fallback: [_firstPoster, _searchField],
+    );
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([widget.store, _query]),
+    listenable: _listenable,
     builder: (context, _) {
       final history = widget.store.history;
       final sources = watchedSources(history);
       final source = sources.any((site) => site.id == _source) ? _source : '';
-      final shown = [
-        for (final entry in history)
-          if ((source.isEmpty || entry.drama.source == source) &&
-              matchesWatchTitle(entry, _query.text))
-            entry,
-      ];
+      final matches = _titleIndex.matcher(history, _query.text);
+      final shown = source.isEmpty && _query.text.isEmpty
+          ? history
+          : [
+              for (final entry in history)
+                if ((source.isEmpty || entry.drama.source == source) &&
+                    matches(entry.drama.title))
+                  entry,
+            ];
       final view = (
         history: history,
         sources: sources,
@@ -159,7 +172,8 @@ class _HistoryPageState extends State<HistoryPage> {
         },
         child: switch (AppScope.formFactorOf(context)) {
           FormFactor.phone => _phone(context, view),
-          FormFactor.pad || FormFactor.window => _wide(context, view),
+          FormFactor.pad => _wide(context, view),
+          FormFactor.window => _desktop(context, view),
           FormFactor.television => _television(context, view),
         },
       );
@@ -177,10 +191,14 @@ class _HistoryPageState extends State<HistoryPage> {
     height: height,
     onSubmitted: (_) {},
     letterKeyboard: widget.store.televisionKeyboard,
-    matches: (query) async => {
-      for (final entry in widget.store.history)
-        if (matchesWatchTitle(entry, query)) entry.drama.title,
-    }.toList(),
+    matches: (query) async {
+      final history = widget.store.history;
+      final matches = _titleIndex.matcher(history, query);
+      return {
+        for (final entry in history)
+          if (matches(entry.drama.title)) entry.drama.title,
+      }.toList();
+    },
   );
 
   Widget _textButton(
@@ -189,7 +207,6 @@ class _HistoryPageState extends State<HistoryPage> {
     IconData? icon,
     FocusNode? focusNode,
   }) => FocusRing(
-    radius: 20,
     child: icon == null
         ? TextButton(
             focusNode: focusNode,
@@ -213,25 +230,29 @@ class _HistoryPageState extends State<HistoryPage> {
     ),
     _textButton(
       tr('清空'),
-      view.shown.isEmpty ? null : () => _remove(_ids(view), clear: true),
+      view.shown.isEmpty ? null : () => _remove(view, _ids(view), clear: true),
       icon: icons ? Icons.delete_outline_rounded : null,
     ),
   ];
 
-  Widget _selectAll(_View view) {
+  Widget _selectAll(_View view, {bool desktop = false}) {
     final all = _ids(view);
     final everything = view.selection!.length == all.length;
-    return _textButton(
-      everything ? tr('取消全选') : tr('全选'),
-      () => setState(() => _selection = everything ? {} : all),
-    );
+    final label = everything ? tr('取消全选') : tr('全选');
+    void toggle() => setState(() => _selection = everything ? {} : all);
+    if (desktop) {
+      return DesktopToolbarButton(
+        onPressed: all.isEmpty ? null : toggle,
+        child: Text(all.isEmpty ? tr('全选') : label),
+      );
+    }
+    return _textButton(label, toggle);
   }
 
   Widget _deleteButton(_View view) {
     final colors = Theme.of(context).colorScheme;
     final selection = view.selection!;
     return FocusRing(
-      radius: 20,
       child: FilledButton.icon(
         style: FilledButton.styleFrom(
           backgroundColor: colors.error,
@@ -239,7 +260,7 @@ class _HistoryPageState extends State<HistoryPage> {
         ),
         onPressed: selection.isEmpty
             ? null
-            : () => _remove(selection, clear: false),
+            : () => _remove(view, selection, clear: false),
         icon: const Icon(Icons.delete_outline_rounded, size: 18),
         label: Text(tr('删除')),
       ),
@@ -264,7 +285,11 @@ class _HistoryPageState extends State<HistoryPage> {
             : tr('已选择 {0} 部', [view.selection!.length]),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(fontSize: size, fontWeight: FontWeight.w800),
+        style: TextStyle(
+          fontSize: size,
+          fontWeight: FontWeight.w700,
+          height: 1.25,
+        ),
       ),
     ),
   );
@@ -316,43 +341,108 @@ class _HistoryPageState extends State<HistoryPage> {
   Widget _phone(BuildContext context, _View view) {
     final selection = view.selection;
     final root = widget.root;
-    return Scaffold(
-      appBar: root
+    final headerPrefs = widget.store.headerPreferences;
+    final frosted = headerPrefs.style == HeaderStyle.frostedGradient;
+    PreferredSizeWidget buildAppBar({required bool transparent}) => AppBar(
+      primary: !transparent,
+      backgroundColor: transparent ? Colors.transparent : null,
+      surfaceTintColor: transparent ? Colors.transparent : null,
+      elevation: transparent ? 0 : null,
+      scrolledUnderElevation: transparent ? 0 : null,
+      toolbarHeight: transparent ? kToolbarHeight : null,
+      leading: selection == null
           ? null
-          : AppBar(
-              leading: selection == null
-                  ? null
-                  : IconButton(
-                      tooltip: tr('退出编辑'),
-                      onPressed: _finishEditing,
-                      icon: const Icon(Icons.close_rounded),
-                    ),
-              title: FadeSwitcher(
-                duration: Motion.short,
-                alignment: AlignmentDirectional.centerStart,
-                child: Text(
-                  key: ValueKey(selection == null),
-                  selection == null
-                      ? tr('观看记录')
-                      : tr('已选择 {0} 部', [selection.length]),
-                ),
-              ),
-              actions: [
-                FadeSwitcher(
-                  duration: Motion.short,
-                  alignment: AlignmentDirectional.centerEnd,
-                  child: Row(
-                    key: ValueKey(selection == null),
-                    mainAxisSize: MainAxisSize.min,
-                    children: selection == null
-                        ? _browseActions(view, icons: false)
-                        : [_selectAll(view)],
+          : IconButton(
+              tooltip: tr('退出编辑'),
+              onPressed: _finishEditing,
+              icon: const Icon(Icons.close_rounded),
+            ),
+      title: FadeSwitcher(
+        duration: Motion.short,
+        alignment: AlignmentDirectional.centerStart,
+        child: Text(
+          key: ValueKey(selection == null),
+          selection == null ? tr('观看记录') : tr('已选择 {0} 部', [selection.length]),
+        ),
+      ),
+      actions: [
+        FadeSwitcher(
+          duration: Motion.short,
+          alignment: AlignmentDirectional.centerEnd,
+          child: Row(
+            key: ValueKey(selection == null),
+            mainAxisSize: MainAxisSize.min,
+            children: selection == null
+                ? _browseActions(view, icons: false)
+                : [_selectAll(view)],
+          ),
+        ),
+        const SizedBox(width: 8),
+      ],
+    );
+    final titleHeader = root
+        ? FadeSwitcher(
+            child: selection == null
+                ? PageHeader(
+                    key: const ValueKey(false),
+                    title: tr('观看记录'),
+                    actions: _browseActions(view, icons: false),
+                  )
+                : PageHeader(
+                    key: const ValueKey(true),
+                    title: tr('已选择 {0} 部', [selection.length]),
+                    actions: [
+                      _selectAll(view),
+                      _textButton(tr('完成'), _finishEditing),
+                    ],
                   ),
+          )
+        : null;
+    final Widget body;
+    if (frosted) {
+      final topInset = MediaQuery.paddingOf(context).top;
+      final headerHeight = root ? PageHeader.phoneHeight : kToolbarHeight;
+      final headerExtent = topInset + headerHeight;
+      final headerChild = root
+          ? titleHeader!
+          : SizedBox(
+              height: kToolbarHeight,
+              child: buildAppBar(transparent: true),
+            );
+      body = SafeArea(
+        top: false,
+        bottom: false,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _content(
+              context,
+              view,
+              inset: 16,
+              top: headerExtent,
+              header: [
+                Padding(
+                  padding: EdgeInsets.fromLTRB(16, root ? 0 : 4, 16, 8),
+                  child: _search(),
                 ),
-                const SizedBox(width: 8),
+                ?_sources(view, inset: 16, scroll: true),
               ],
             ),
-      body: SafeArea(
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: FrostedPageHeader(
+                topInset: topInset,
+                opacity: headerPrefs.opacity,
+                child: headerChild,
+              ),
+            ),
+          ],
+        ),
+      );
+    } else {
+      body = SafeArea(
         top: root,
         bottom: false,
         child: _content(
@@ -360,23 +450,7 @@ class _HistoryPageState extends State<HistoryPage> {
           view,
           inset: 16,
           header: [
-            if (root)
-              FadeSwitcher(
-                child: selection == null
-                    ? PageHeader(
-                        key: const ValueKey(false),
-                        title: tr('观看记录'),
-                        actions: _browseActions(view, icons: false),
-                      )
-                    : PageHeader(
-                        key: const ValueKey(true),
-                        title: tr('已选择 {0} 部', [selection.length]),
-                        actions: [
-                          _selectAll(view),
-                          _textButton(tr('完成'), _finishEditing),
-                        ],
-                      ),
-              ),
+            ?titleHeader,
             Padding(
               padding: EdgeInsets.fromLTRB(16, root ? 0 : 4, 16, 8),
               child: _search(),
@@ -384,7 +458,11 @@ class _HistoryPageState extends State<HistoryPage> {
             ?_sources(view, inset: 16, scroll: true),
           ],
         ),
-      ),
+      );
+    }
+    return Scaffold(
+      appBar: root || frosted ? null : buildAppBar(transparent: false),
+      body: body,
       bottomNavigationBar: selection == null
           ? null
           : SafeArea(
@@ -396,52 +474,147 @@ class _HistoryPageState extends State<HistoryPage> {
     );
   }
 
-  Widget _wide(BuildContext context, _View view) => Scaffold(
-    body: SafeArea(
-      bottom: false,
-      child: _content(
-        context,
-        view,
-        inset: 24,
-        header: [
-          LayoutBuilder(
-            builder: (context, constraints) => Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 24, 8),
+  Widget _desktop(BuildContext context, _View view) {
+    final selection = view.selection;
+    return Scaffold(
+      body: SafeArea(
+        bottom: false,
+        child: _content(
+          context,
+          view,
+          inset: DesktopPageHeader.inset,
+          header: [
+            DesktopPageHeader(
+              leading: !widget.root && selection == null
+                  ? const BackButton()
+                  : null,
+              title: selection == null
+                  ? tr('历史')
+                  : tr('已选择 {0} 部', [selection.length]),
+              search: selection == null
+                  ? DesktopSearchField(
+                      controller: _query,
+                      focusNode: _searchField,
+                      hint: tr('搜索观看记录'),
+                    )
+                  : null,
+              actions: selection == null
+                  ? [
+                      Tooltip(
+                        message: tr('清空'),
+                        child: DesktopToolbarButton(
+                          onPressed: view.shown.isEmpty
+                              ? null
+                              : () => _remove(view, _ids(view), clear: true),
+                          horizontalPadding: 0,
+                          child: const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 20,
+                          ),
+                        ),
+                      ),
+                      DesktopToolbarButton(
+                        onPressed: view.shown.isEmpty ? null : _startEditing,
+                        child: Text(tr('编辑')),
+                      ),
+                    ]
+                  : [
+                      _selectAll(view, desktop: true),
+                      DesktopToolbarButton(
+                        color: Theme.of(context).colorScheme.error,
+                        onPressed: selection.isEmpty
+                            ? null
+                            : () => _remove(view, selection, clear: false),
+                        child: Text(tr('删除')),
+                      ),
+                      DesktopToolbarButton(
+                        color: Theme.of(context).colorScheme.primary,
+                        onPressed: _finishEditing,
+                        child: Text(tr('完成')),
+                      ),
+                    ],
+            ),
+            if (view.sources.length >= 2)
+              DesktopSegmentedControl(
+                keyPrefix: 'history-source',
+                selected: view.source,
+                onSelected: (id) => setState(() => _source = id),
+                options: {
+                  '': tr('全部'),
+                  for (final site in view.sources) site.id: site.name,
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _wide(BuildContext context, _View view) {
+    final leading = ToggleIconSwitcher(
+      child: view.selection == null
+          ? widget.root
+                ? const SizedBox(key: ValueKey(false), width: 8)
+                : const BackButton(key: ValueKey(false))
+          : IconButton(
+              key: const ValueKey(true),
+              tooltip: tr('退出编辑'),
+              onPressed: _finishEditing,
+              icon: const Icon(Icons.close_rounded),
+            ),
+    );
+    final title = _title(view, 28);
+    final search = _search();
+    final actions = view.selection == null
+        ? _browseActions(view)
+        : _editActions(view);
+    return Scaffold(
+      body: SafeArea(
+        bottom: false,
+        child: _content(
+          context,
+          view,
+          inset: 32,
+          header: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 32, 16),
               child: SizedBox(
                 height: 48,
-                child: Row(
-                  spacing: 8,
-                  children: [
-                    ToggleIconSwitcher(
-                      child: view.selection == null
-                          ? widget.root
-                                ? const SizedBox(key: ValueKey(false), width: 8)
-                                : const BackButton(key: ValueKey(false))
-                          : IconButton(
-                              key: const ValueKey(true),
-                              tooltip: tr('退出编辑'),
-                              onPressed: _finishEditing,
-                              icon: const Icon(Icons.close_rounded),
-                            ),
-                    ),
-                    Expanded(child: _title(view, 28)),
-                    _trailing(
-                      view,
-                      SizedBox(
-                        width: (constraints.maxWidth - 400).clamp(160.0, 280.0),
-                        child: _search(),
+                child: LayoutBuilder(
+                  builder: (context, constraints) => Row(
+                    spacing: 8,
+                    children: [
+                      leading,
+                      Expanded(child: title),
+                      FadeSwitcher(
+                        child: Row(
+                          key: ValueKey(view.selection != null),
+                          mainAxisSize: MainAxisSize.min,
+                          spacing: 8,
+                          children: [
+                            if (view.selection == null)
+                              SizedBox(
+                                width: (constraints.maxWidth + 36 - 400).clamp(
+                                  160.0,
+                                  280.0,
+                                ),
+                                child: search,
+                              ),
+                            ...actions,
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          ?_sources(view, inset: 24),
-        ],
+            ?_sources(view, inset: 32),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _television(BuildContext context, _View view) => Scaffold(
     body: SafeArea(
@@ -482,41 +655,113 @@ class _HistoryPageState extends State<HistoryPage> {
     ),
   );
 
-  (int, double, double) _grid(BuildContext context, double width) {
-    switch (AppScope.formFactorOf(context)) {
-      case FormFactor.phone:
-        return (3, 10, 20);
-      case FormFactor.television:
-        return (6, 20, 24);
-      case FormFactor.pad || FormFactor.window:
-        final desktop = AppScope.formFactorOf(context) == FormFactor.window;
-        final minimum = desktop ? 140.0 : 120.0;
-        final gap = desktop ? 18.0 : 16.0;
-        final columns = ((width + gap) / (minimum + gap)).floor().clamp(1, 99);
-        return (columns, gap, desktop ? 22 : 20);
-    }
-  }
-
   Widget _content(
     BuildContext context,
     _View view, {
     required double inset,
     double top = 0,
     required List<Widget> header,
-  }) => LayoutBuilder(
-    builder: (context, constraints) {
-      final width = constraints.maxWidth - inset * 2;
-      final (columns, gap, runGap) = _grid(context, width);
-      final tile = (width - gap * (columns - 1)) / columns;
-      final now = DateTime.now();
-      final periods = <WatchPeriod, List<WatchEntry>>{};
-      for (final entry in view.shown) {
-        periods
-            .putIfAbsent(WatchPeriod.of(entry.updatedAt, now), () => [])
-            .add(entry);
-      }
-      final first = view.shown.firstOrNull;
-      return CustomScrollView(
+  }) {
+    final periodOf = WatchPeriod.classifier(DateTime.now());
+    final periods = <WatchPeriod, List<WatchEntry>>{};
+    for (final entry in view.shown) {
+      periods.putIfAbsent(periodOf(entry.updatedAt), () => []).add(entry);
+    }
+    final first = view.shown.firstOrNull;
+    final desktop = AppScope.formFactorOf(context) == FormFactor.window;
+    final sectionSlivers = <Widget>[];
+    var waveBase = 0;
+    for (final (section, MapEntry(key: period, value: entries))
+        in periods.entries.indexed) {
+      final columnsRef = _columnsFor(section);
+      final cols = math.max(1, columnsRef.value);
+      final topRow = columnsRef.topRow;
+      final sectionWave = waveBase;
+      final gridWaveBase = topRow > 0 ? 0 : sectionWave + 1;
+      sectionSlivers.add(
+        SliverPadding(
+          padding: desktop
+              ? DesktopPageHeader.sectionPadding(
+                  first: section == 0,
+                  hasFilters: view.sources.length >= 2,
+                )
+              : EdgeInsets.fromLTRB(inset + 4, 12, inset, 10),
+          sliver: SliverToBoxAdapter(
+            child: StaggerWave(
+              wave: sectionWave,
+              child: Semantics(
+                header: true,
+                child: Text(
+                  period.label,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      sectionSlivers.add(
+        SliverPadding(
+          key: ValueKey(period),
+          padding: EdgeInsets.symmetric(horizontal: inset),
+          sliver: ListMotion(
+            focusOwner: AppScope.of(context).television ? this : null,
+            filter: (view.source, _query.text, widget.store.profile.id),
+            ids: entries.map((entry) => entry.drama.id),
+            builder: (changes) => SliverGrid.builder(
+              findChildIndexCallback: changes.indexOf,
+              gridDelegate: AdaptivePosterGridDelegate.progress(
+                context,
+                columnsRef: columnsRef,
+              ),
+              itemCount: entries.length,
+              itemBuilder: (context, index) {
+                final entry = entries[index];
+                final currentCols = math.max(1, columnsRef.value);
+                final relRow = math.max(
+                  0,
+                  (index ~/ currentCols) - columnsRef.topRow,
+                );
+                final wave = gridWaveBase + relRow + (index % currentCols);
+                return changes.item(
+                  StaggerWave(
+                    key: ValueKey(entry.drama.id),
+                    wave: wave,
+                    child: Focus(
+                      canRequestFocus: false,
+                      skipTraversal: true,
+                      onKeyEvent: (_, event) => wrapGridRow(
+                        index,
+                        columnsRef.value,
+                        entries.length,
+                        event,
+                      ),
+                      child: _poster(
+                        context,
+                        entry,
+                        view.selection,
+                        focusNode: entry == first ? _firstPoster : null,
+                      ),
+                    ),
+                  ),
+                  position: columnsRef.position,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      final totalRows = (entries.length + cols - 1) ~/ cols;
+      final visibleRows = math.max(0, totalRows - topRow);
+      waveBase += (topRow > 0 ? 0 : 1) + visibleRows;
+    }
+    return StaggerScope(
+      trigger: view.source,
+      child: CustomScrollView(
+        dragStartBehavior: AppScope.dragStartOf(context),
         slivers: [
           SliverPadding(
             padding: EdgeInsets.only(top: top),
@@ -525,136 +770,66 @@ class _HistoryPageState extends State<HistoryPage> {
           if (view.shown.isEmpty)
             SliverFillRemaining(
               hasScrollBody: false,
-              child: FadeSwitcher(
-                scale: true,
-                child: StatusView(
-                  key: ValueKey(view.history.isEmpty),
-                  title: view.history.isEmpty ? tr('还没有观看记录') : tr('没有匹配的记录'),
-                  message: view.history.isEmpty
-                      ? missingSourceHint(
-                          widget.store.missingSourceRecords().history,
-                          tr('条观看记录'),
-                        )
-                      : null,
-                  icon: view.history.isEmpty
-                      ? Icons.history_rounded
-                      : Icons.search_off_rounded,
+              child: StaggerWave(
+                wave: 0,
+                child: FadeSwitcher(
+                  scale: true,
+                  child: StatusView(
+                    key: ValueKey(view.history.isEmpty),
+                    title: view.history.isEmpty ? tr('还没有观看记录') : tr('没有匹配的记录'),
+                    message: view.history.isEmpty
+                        ? missingSourceHint(
+                            widget.store.missingSourceRecords().history,
+                            tr('条观看记录'),
+                          )
+                        : null,
+                    icon: view.history.isEmpty
+                        ? Icons.history_rounded
+                        : Icons.search_off_rounded,
+                  ),
                 ),
               ),
             )
           else ...[
-            for (final MapEntry(key: period, value: entries)
-                in periods.entries) ...[
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(inset + 4, 12, inset, 10),
-                sliver: SliverToBoxAdapter(
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      period.label,
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              SliverPadding(
-                padding: EdgeInsets.symmetric(horizontal: inset),
-                sliver: SliverGrid.builder(
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columns,
-                    crossAxisSpacing: gap,
-                    mainAxisSpacing: runGap,
-                    mainAxisExtent: ProgressPoster.extentFor(context, tile),
-                  ),
-                  itemCount: entries.length,
-                  itemBuilder: (context, index) {
-                    final entry = entries[index];
-                    return Focus(
-                      key: ValueKey(entry.drama.id),
-                      canRequestFocus: false,
-                      skipTraversal: true,
-                      onKeyEvent: (_, event) =>
-                          wrapGridRow(index, columns, entries.length, event),
-                      child: EnterOnce(
-                        id: entry.drama.id,
-                        played: _entered,
-                        index: index,
-                        child: _poster(
-                          context,
-                          entry,
-                          tile,
-                          view.selection,
-                          focusNode: entry == first ? _firstPoster : null,
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
+            ...sectionSlivers,
             SliverPadding(
               padding: EdgeInsets.only(
-                bottom: AppScope.of(context).television ? 27 : 32,
+                bottom: AppScope.of(context).television
+                    ? 27
+                    : 32 + MediaQuery.paddingOf(context).bottom,
               ),
             ),
           ],
         ],
-      );
-    },
-  );
+      ),
+    );
+  }
 
   Widget _poster(
     BuildContext context,
     WatchEntry entry,
-    double width,
     Set<String>? selection, {
     FocusNode? focusNode,
   }) {
     final drama = entry.drama;
     final total = drama.episodes;
-    final long = tr('看到第 {0} 集 / 共 {1} 集', [entry.episode, total]);
+    final finished = total > 0 && entry.episode >= total && entry.finished;
     return ProgressPoster(
       drama: drama,
-      width: width,
       focusNode: focusNode,
       progress: total > 0 ? entry.episode / total : 0,
-      caption: total > 0 && entry.episode >= total && entry.finished
-          ? tr('已看完')
-          : total > 0 && _fits(context, long, width)
-          ? long
-          : tr('看到第 {0} 集', [entry.episode]),
+      caption: finished ? tr('已看完') : tr('看到第 {0} 集', [entry.episode]),
+      longCaption: !finished && total > 0
+          ? tr('看到第 {0} 集 / 共 {1} 集', [entry.episode, total])
+          : null,
       tag: SourceSite.byId(drama.source).name,
       selected: selection?.contains(drama.id),
       onTap: selection == null
-          ? () => openPage<void>(
-              context,
-              (_) => DetailPage(store: widget.store, drama: drama),
-            )
+          ? () => openDramaDetail(context, widget.store, drama)
           : () => _toggle(drama.id),
       onMore: selection == null
           ? () => setState(() => _selection = {drama.id})
           : null,
     );
-  }
-
-  bool _fits(BuildContext context, String text, double width) {
-    final painter = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: DefaultTextStyle.of(context).style.copyWith(
-          fontSize: AppScope.of(context).television ? 13 : 12,
-          height: 1.3,
-        ),
-      ),
-      textScaler: MediaQuery.textScalerOf(context),
-      textDirection: TextDirection.ltr,
-      maxLines: 1,
-    )..layout();
-    final fits = painter.width <= width - 4;
-    painter.dispose();
-    return fits;
   }
 }

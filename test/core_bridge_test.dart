@@ -33,6 +33,113 @@ Matcher _failure(Object message) => throwsA(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('module preview carries the selected repository and revision', () async {
+    const url = 'https://example.org/index.json';
+    final repository = NativeRepository(
+      nativeRequest: (body) async {
+        final request = jsonDecode(body) as Map<String, dynamic>;
+        expect(request['indexUrl'], url);
+        final entry = {
+          'id': 'one',
+          'name': 'One',
+          'version': '1.2.3',
+          'indexUrl': url,
+          'revision': 'snapshot',
+        };
+        if (request['action'] == 'moduleIndex') {
+          return {
+            'ok': true,
+            'data': {
+              'items': [entry],
+            },
+          };
+        }
+        expect(request['action'], 'prepareModule');
+        expect(request['revision'], 'snapshot');
+        expect(request['source'], 'one');
+        return {
+          'ok': true,
+          'data': {
+            ...entry,
+            'installed': true,
+            'previousIndexUrl': 'https://other.test/index.json',
+          },
+        };
+      },
+    );
+    final entry = (await repository.moduleIndex(indexUrl: url)).entries.single;
+    final preview = await repository.prepareModule(
+      indexed: entry.id,
+      indexUrl: entry.indexUrl,
+      revision: entry.revision,
+    );
+    expect(preview.changesSource, isTrue);
+    expect(preview.indexUrl, url);
+  });
+
+  test(
+    'cloud update results retain per-module status and legacy uncertainty',
+    () async {
+      final results = [
+        {
+          'updated': false,
+          'items': [
+            {'id': 'hongguo', 'status': 'current', 'version': '1.0.13'},
+            {'id': 'other', 'status': 'download_failed'},
+          ],
+        },
+        {'updated': false},
+      ];
+      final repository = NativeRepository(
+        nativeRequest: (body) async {
+          expect(jsonDecode(body)['action'], 'updateBundledModules');
+          return {'ok': true, 'data': results.removeAt(0)};
+        },
+      );
+      final current = await repository.updateBundledModules();
+      expect(current.first.version, '1.0.13');
+      expect(current.first.failed, isFalse);
+      expect(current.last.retryable, isTrue);
+      final legacy = await repository.updateBundledModules();
+      expect(legacy.single.failed, isTrue);
+      expect(legacy.single.retryable, isFalse);
+    },
+  );
+
+  test(
+    'preload transfers ownership only when the player will buffer',
+    () async {
+      final calls = <Map<String, dynamic>>[];
+      final repository = NativeRepository(
+        nativeRequest: (body) async {
+          calls.add(jsonDecode(body) as Map<String, dynamic>);
+          return {
+            'ok': true,
+            'data': {'url': 'https://example.test/clip.mp4', 'session': 'clip'},
+          };
+        },
+      );
+      final show = drama('queue');
+      final episode = Episode({'id': 'next'}, 2);
+      await repository.preload(show, episode);
+      final next = await repository.preload(
+        show,
+        episode,
+        queueManaged: true,
+        quality: 1080,
+        online: true,
+      );
+      expect(next?.session, 'clip');
+      expect(calls, hasLength(2));
+      expect(calls.first.containsKey('queueManaged'), isFalse);
+      expect(calls.last['queueManaged'], isTrue);
+      expect(calls.last['action'], 'preload');
+      expect(calls.last['quality'], 1080);
+      expect(calls.last['force'], isTrue);
+      expect(calls.last['index'], 2);
+    },
+  );
+
   test('native rate limits retain the retry instant and error details', () {
     final failure = AppFailure.fromNative({
       'ok': false,
@@ -166,5 +273,79 @@ void main() {
     ]) {
       await expectLater(request(), _failure('仅管理员可登录或退出站源账号'));
     }
+  });
+
+  test('guest auto-login skips captcha when source does not declare slider', () async {
+    final calls = <Map<String, dynamic>>[];
+    const deviceId = '0123456789abcdef0123456789abcdef';
+    final repository = NativeRepository(
+      nativeRequest: (body) async {
+        final req = jsonDecode(body) as Map<String, dynamic>;
+        calls.add(req);
+        if (req['action'] == 'installId') {
+          return {'ok': true, 'data': {'id': deviceId}};
+        }
+        if (req['action'] == 'sourceAccount') {
+          final command = req['command'];
+          if (command == null) {
+            return {'ok': true, 'data': {'loggedIn': false, 'guest': true}};
+          }
+          if (command == 'register') {
+            final account = req['account'] as Map<String, dynamic>;
+            expect(account['identifier'], deviceId);
+            expect(account['password'], deviceId);
+            expect(account.containsKey('captchaId'), isFalse);
+            return {
+              'ok': true,
+              'data': {'loggedIn': true, 'guest': true, 'name': '游客'},
+            };
+          }
+        }
+        fail('unexpected request: $req');
+      },
+    );
+
+    final account = await repository.ensureGuestSourceAccount('huangdou');
+    expect(account.loggedIn, isTrue);
+    expect(account.name, '游客');
+    expect(
+      calls.map((c) => '${c['action']}:${c['command'] ?? ''}'),
+      ['sourceAccount:', 'installId:', 'sourceAccount:register'],
+    );
+  });
+
+  test('guest auto-login without captcha falls back to login when account exists', () async {
+    final commands = <String>[];
+    const deviceId = 'fedcba9876543210fedcba9876543210';
+    final repository = NativeRepository(
+      nativeRequest: (body) async {
+        final req = jsonDecode(body) as Map<String, dynamic>;
+        if (req['action'] == 'installId') {
+          return {'ok': true, 'data': {'id': deviceId}};
+        }
+        if (req['action'] == 'sourceAccount') {
+          final command = (req['command'] as String?) ?? '';
+          commands.add(command);
+          if (command == '') {
+            return {'ok': true, 'data': {'loggedIn': false, 'guest': true}};
+          }
+          if (command == 'register') {
+            return {'ok': false, 'error': '账号已存在'};
+          }
+          if (command == 'login') {
+            return {
+              'ok': true,
+              'data': {'loggedIn': true, 'guest': true, 'name': '老设备'},
+            };
+          }
+        }
+        fail('unexpected request: $req');
+      },
+    );
+
+    final account = await repository.ensureGuestSourceAccount('huangdou');
+    expect(account.loggedIn, isTrue);
+    expect(account.name, '老设备');
+    expect(commands, ['', 'register', 'login']);
   });
 }

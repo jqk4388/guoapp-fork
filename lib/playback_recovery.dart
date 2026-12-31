@@ -12,11 +12,13 @@ class PlaybackRecovery {
     _refreshed = false;
   }
 
-  PlaybackRecoveryAction next(PlaybackPlan plan) {
+  PlaybackRecoveryAction next(PlaybackPlan plan, {bool preferRefresh = false}) {
     if (_attempts >= maxAttempts) {
       return PlaybackRecoveryAction.stop;
     }
-    if (plan.hasAlternative) {
+    final reserveRefresh =
+        !_refreshed && (preferRefresh || _attempts == maxAttempts - 1);
+    if (plan.hasAlternative && !reserveRefresh) {
       _attempts++;
       return PlaybackRecoveryAction.alternative;
     }
@@ -26,6 +28,29 @@ class PlaybackRecovery {
       return PlaybackRecoveryAction.refresh;
     }
     return PlaybackRecoveryAction.stop;
+  }
+}
+
+class QueueStartup {
+  QueueStartup(this._lastGrowth);
+
+  DateTime _lastGrowth;
+  Duration _buffer = Duration.zero;
+
+  bool timedOut({
+    required DateTime now,
+    required Duration buffer,
+    required bool playing,
+    required bool buffering,
+  }) {
+    if (buffer > _buffer) {
+      _buffer = buffer;
+      _lastGrowth = now;
+    }
+    final idle = now.difference(_lastGrowth);
+    return buffering
+        ? idle >= const Duration(seconds: 8)
+        : !playing && idle >= const Duration(seconds: 5);
   }
 }
 

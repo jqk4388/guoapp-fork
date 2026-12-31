@@ -27,7 +27,9 @@ dependencies:
   flutter_foreground_task: 11.0.3
   ffmpeg_kit_flutter_new_min_gpl: 2.6.7
   file_picker: 13.1.0
+  archive: ^4.3.0
   crypto: ^3.0.7
+  xml: ^7.0.1
   window_manager: ^0.5.1
   package_info_plus: ^10.2.1
   dynamic_color: ^2.1.0
@@ -56,5 +58,8 @@ flutter:
   config:
     enable-swift-package-manager: false
   uses-material-design: true
+  shaders:
+    - shaders/dock_glass.frag
+    - shaders/header_glass.frag
   assets:
     - assets/danmaku_emoji/

@@ -12,6 +12,7 @@ import '../../diary_service.dart';
 import '../../local_store.dart';
 import '../../picture_in_picture.dart';
 import '../../playback_session.dart';
+import '../../wide_window.dart';
 import '../app_scope.dart';
 import 'audio_player_page.dart';
 import 'landscape_player_page.dart';
@@ -21,6 +22,7 @@ import 'player_page.dart';
 import 'portrait_player_page.dart';
 import 'television_player_page.dart';
 import 'window_fullscreen.dart';
+import 'window_opacity.dart';
 
 class PlaybackPage extends StatefulWidget {
   const PlaybackPage({super.key, required this.store, required this.handle});
@@ -39,6 +41,7 @@ class _PlaybackPageState extends State<PlaybackPage> {
   late bool _wideVideo = _measure();
   late bool _audio = _session.audio;
   MediaQueryData? _media;
+  Widget? _pageBeforeMini;
   bool _shown = false;
   bool _locked = false;
   bool _forceDispose = false;
@@ -99,12 +102,23 @@ class _PlaybackPageState extends State<PlaybackPage> {
     if (_pip.onDiagnostic == _recordPiPDiagnostic) _pip.onDiagnostic = null;
     if (_pip.onSeek == _seekInPictureInPicture) _pip.onSeek = null;
     _pip.clear();
-    if (_pip.window) unawaited(_restore());
+    if (_pip.window) {
+      unawaited(_restore());
+      if (_windowFullscreen) {
+        unawaited(
+          WideWindow.instance.transition(
+            () => setWindowFullScreen(false, waitForTransition: true),
+          ),
+        );
+      }
+      unawaited(WideWindow.instance.restore());
+    }
     _unbind();
     _pageScope.dispose();
     if (_padFullscreen.value) _applyPadFullscreen(false);
     _padFullscreen.dispose();
     unawaited(AppDevice.resetBrightness());
+    if (Platform.isWindows) resetWindowOpacity();
     final canDock =
         !_forceDispose &&
         !_televisionCached &&
@@ -332,14 +346,27 @@ class _PlaybackPageState extends State<PlaybackPage> {
   Future<void> _enterMini() async {
     _closeRoutesAbove();
     _session.setLocked(false);
-    await _pip.enter(_session.aspectRatio, frame: widget.store.miniWindow);
+    Future<void> enter() async {
+      if (!mounted) return;
+      await _pip.enter(_session.aspectRatio, frame: widget.store.miniWindow);
+    }
+
+    if (desktopPlatform) {
+      await WideWindow.instance.transition(enter);
+    } else {
+      await enter();
+    }
   }
 
   Future<void> _restore() async {
-    final frame = await _pip.exit();
-    if (frame != null) {
-      unawaited(widget.store.setMiniWindow(frame).catchError((Object _) {}));
-    }
+    if (!_pip.window) return;
+    final store = widget.store;
+    await WideWindow.instance.transition(() async {
+      final frame = await _pip.exit();
+      if (frame != null) {
+        unawaited(store.setMiniWindow(frame).catchError((Object _) {}));
+      }
+    });
   }
 
   Future<void> _close() async {
@@ -389,7 +416,13 @@ class _PlaybackPageState extends State<PlaybackPage> {
             offstage: shown,
             child: MediaQuery(
               data: _media!,
-              child: Builder(builder: _page),
+              child: Builder(
+                builder: (context) {
+                  if (!desktopPlatform) return _page(context);
+                  if (!_pip.window) _pageBeforeMini = _page(context);
+                  return _pageBeforeMini ??= _page(context);
+                },
+              ),
             ),
           ),
         ),
@@ -428,7 +461,14 @@ class _PlaybackPageState extends State<PlaybackPage> {
     }
     if (desktopPlatform) {
       final size = MediaQuery.sizeOf(context);
-      return switch (form) {
+      final keepDesktop =
+          Platform.isWindows &&
+          (AppScope.of(context).formFactor == null ||
+              form == FormFactor.window) &&
+          (WideWindow.instance.portrait ||
+              _windowFullscreen ||
+              !_padFullscreen.value && _session.aspectKnown && !_wideVideo);
+      return switch (keepDesktop ? FormFactor.window : form) {
         FormFactor.phone when _padFullscreen.value => _padPage(context, mini),
         FormFactor.phone
             when _wideVideo &&
@@ -447,7 +487,8 @@ class _PlaybackPageState extends State<PlaybackPage> {
         ),
         FormFactor.pad => _padPage(context, mini),
         FormFactor.window
-            when !_windowFullscreen &&
+            when !keepDesktop &&
+                !_windowFullscreen &&
                 (_padFullscreen.value || size.width <= size.height) =>
           _padPage(context, mini),
         FormFactor.window => PlayerPage(

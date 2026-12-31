@@ -10,6 +10,7 @@ import '../../desktop_player_bindings.dart';
 import '../../local_store.dart';
 import '../../models.dart';
 import '../../playback_preferences.dart';
+import '../../playback_seek_preview.dart';
 import '../../playback_session.dart';
 import '../../subtitle_overlay.dart';
 import '../app_scope.dart';
@@ -29,6 +30,7 @@ import 'player_lock.dart';
 import 'player_surface.dart';
 import 'player_input.dart';
 import 'player_video.dart';
+import 'skip_settings.dart';
 import 'swipe_controls.dart';
 
 const _maskHeight = 68.0;
@@ -74,10 +76,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
   int _sheets = 0;
   bool _lockArmed = false;
   int _heldIndex = -1;
-  bool _dragging = false;
-  double? _seekValue;
-  double? _seekTarget;
-  Timer? _seekTimer;
+  late final _seek = PlaybackSeekPreview(() => _session);
   Timer? _idleTimer;
   bool _idle = false;
   bool _quietSwitch = false;
@@ -98,19 +97,41 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _session.addListener(_changed);
+    _session.skipNotice.addListener(_onSkipNotice);
     _bind();
     _wake();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+  }
+
+  @override
+  void didUpdateWidget(PortraitPlayerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.handle.session, _session)) {
+      oldWidget.handle.session.removeListener(_changed);
+      oldWidget.handle.session.skipNotice.removeListener(_onSkipNotice);
+      _session.addListener(_changed);
+      _session.skipNotice.addListener(_onSkipNotice);
+      _bind();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+    }
+  }
+
+  void _onSkipNotice() {
+    if (!mounted) return;
+    final message = _session.takePendingSkipNotice();
+    if (message != null) _say(message);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _session.removeListener(_changed);
+    _session.skipNotice.removeListener(_onSkipNotice);
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
     _hintTimer?.cancel();
-    _seekTimer?.cancel();
+    _seek.dispose();
     _idleTimer?.cancel();
     if (_immersive) {
       unawaited(
@@ -128,6 +149,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
       _session.setForeground(playerVisible(state));
 
   void _bind() {
+    _seek.syncSource();
     final player = _session.player;
     if (identical(player, _bound)) return;
     _bound = player;
@@ -136,14 +158,6 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
     }
     _subscriptions.clear();
     final stream = player.stream;
-    _subscriptions.add(
-      stream.position.listen((position) {
-        final target = _seekTarget;
-        if (target != null && (position.inMilliseconds - target).abs() < 1000) {
-          _endSeek();
-        }
-      }),
-    );
     for (final changes in [stream.duration, stream.buffering, stream.playing]) {
       _subscriptions.add(changes.listen((_) => _refresh()));
     }
@@ -173,7 +187,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
       !_session.locked &&
       (!_session.store.playbackPreferences.autoHideControls ||
           !_idle ||
-          _dragging ||
+          _seek.dragging ||
           _session.paused ||
           _session.error != null ||
           _session.loading && !_quietSwitch);
@@ -232,12 +246,6 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
       }
     }
     if (mounted) setState(() {});
-  }
-
-  void _endSeek() {
-    _seekTimer?.cancel();
-    _seekTarget = null;
-    _seekValue = null;
   }
 
   void _say(String text) {
@@ -365,8 +373,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
   }
 
   void _pressStart(LongPressStartDetails details, double width) {
-    final x = details.localPosition.dx;
-    if (x < width / 5 || x > width * 4 / 5) {
+    if (isPortraitPlayerEdge(details.localPosition.dx, width)) {
       if (!_session.boostLocked) _session.holdBoost();
       unawaited(HapticFeedback.selectionClick());
       setState(() {
@@ -558,21 +565,28 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
         children: [
           if (!waiting)
             RepaintBoundary(
-              child: ClipRect(
-                child: AnimatedScale(
-                  scale: _zoom,
-                  duration: _pinching || _snapping
-                      ? Duration.zero
-                      : Motion.of(context, Motion.medium),
-                  curve: Motion.standard,
-                  child: PlayerVideo(
-                    key: ValueKey(player),
-                    handle: widget.handle,
-                    player: player,
-                    fit: session.videoFit,
-                  ),
-                ),
-              ),
+              child: _zoom == 1 && !_pinching && !_snapping
+                  ? PlayerVideo(
+                      key: ValueKey(player),
+                      handle: widget.handle,
+                      player: player,
+                      fit: session.videoFit,
+                    )
+                  : ClipRect(
+                      child: AnimatedScale(
+                        scale: _zoom,
+                        duration: _pinching || _snapping
+                            ? Duration.zero
+                            : Motion.of(context, Motion.medium),
+                        curve: Motion.standard,
+                        child: PlayerVideo(
+                          key: ValueKey(player),
+                          handle: widget.handle,
+                          player: player,
+                          fit: session.videoFit,
+                        ),
+                      ),
+                    ),
             ),
           FadePresence(
             duration: Motion.medium,
@@ -619,6 +633,8 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
               key: const ValueKey('gestures'),
               session: session,
               enabled: !_pinching && !_session.locked,
+              portrait: true,
+              levels: session.store.playbackPreferences.swipeLevels,
               child: LayoutBuilder(
                 builder: (context, constraints) => GestureDetector(
                   behavior: HitTestBehavior.opaque,
@@ -658,46 +674,89 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
       fit: StackFit.expand,
       children: [
         _chrome(
-          const IgnorePointer(
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: _Shade(height: 130, top: true),
-            ),
-          ),
-        ),
-        _chrome(
-          const IgnorePointer(
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: _Shade(height: 220, top: false),
-            ),
+          Stack(
+            fit: StackFit.expand,
+            children: [
+              const IgnorePointer(
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: _Shade(height: 130, top: true),
+                ),
+              ),
+              const IgnorePointer(
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: _Shade(height: 220, top: false),
+                ),
+              ),
+              Positioned(
+                key: const ValueKey('header'),
+                left: left + 4,
+                right: right + 12,
+                top: padding.top,
+                height: 56,
+                child: _header(),
+              ),
+              Positioned(
+                key: const ValueKey('progress'),
+                left: left + 16,
+                right: right + 16,
+                bottom: bottom + 60,
+                height: 32,
+                child: _progress(context),
+              ),
+              Positioned(
+                key: const ValueKey('episodes'),
+                left: left + 16,
+                right: right + (widget.onFullscreen == null ? 16 : 68),
+                bottom: bottom + 16,
+                height: 44,
+                child: _episodeStrip(),
+              ),
+              if (widget.onFullscreen case final onFullscreen?)
+                Positioned(
+                  key: const ValueKey('fullscreen'),
+                  right: right + 16,
+                  bottom: bottom + 16,
+                  width: 44,
+                  height: 44,
+                  child: IconButton(
+                    onPressed: () {
+                      setState(_wake);
+                      onFullscreen();
+                    },
+                    icon: const Icon(Icons.fullscreen_rounded),
+                    color: Colors.white,
+                    tooltip: tr('全屏'),
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.white.withValues(alpha: .14),
+                      shape: smoothShape(AppRadius.control),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
         Center(
-          child: IgnorePointer(
-            child: AnimatedOpacity(
-              opacity: session.ready && session.paused ? 1 : 0,
-              duration: Motion.of(context, Motion.short),
-              curve: Motion.standard,
-              child: AnimatedScale(
-                scale: session.ready && session.paused ? 1 : .8,
-                duration: Motion.of(context, Motion.short),
-                curve: Motion.enter,
-                child: Container(
-                  width: 72,
-                  height: 72,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: .35),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    Icons.play_arrow_rounded,
-                    size: 44,
-                    color: Colors.white.withValues(alpha: .9),
-                  ),
-                ),
-              ),
-            ),
+          child: FadePresence(
+            scaleFrom: .8,
+            child: session.ready && session.paused
+                ? IgnorePointer(
+                    child: Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: .35),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.play_arrow_rounded,
+                        size: 44,
+                        color: Colors.white.withValues(alpha: .9),
+                      ),
+                    ),
+                  )
+                : null,
           ),
         ),
         FadePresence(
@@ -729,67 +788,21 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
             ),
           ),
         Positioned(
-          key: const ValueKey('header'),
-          left: left + 4,
-          right: right + 12,
-          top: padding.top,
-          height: 56,
-          child: _chrome(_header()),
-        ),
-        Positioned(
           left: left,
           right: right,
           bottom: bottom + 140,
-          child: FadePresence(
-            scaleFrom: .9,
-            child: _dragging
-                ? IgnorePointer(
-                    child: Center(child: _seekBubble(_seekValue ?? 0)),
-                  )
-                : null,
-          ),
-        ),
-        Positioned(
-          key: const ValueKey('progress'),
-          left: left + 16,
-          right: right + 16,
-          bottom: bottom + 60,
-          height: 32,
-          child: _chrome(_progress(context)),
-        ),
-        Positioned(
-          key: const ValueKey('episodes'),
-          left: left + 16,
-          right: right + (widget.onFullscreen == null ? 16 : 68),
-          bottom: bottom + 16,
-          height: 44,
-          child: _chrome(_episodeStrip()),
-        ),
-        if (widget.onFullscreen case final onFullscreen?)
-          Positioned(
-            key: const ValueKey('fullscreen'),
-            right: right + 16,
-            bottom: bottom + 16,
-            width: 44,
-            height: 44,
-            child: _chrome(
-              IconButton(
-                onPressed: () {
-                  setState(_wake);
-                  onFullscreen();
-                },
-                icon: const Icon(Icons.fullscreen_rounded),
-                color: Colors.white,
-                tooltip: tr('全屏'),
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.white.withValues(alpha: .14),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-              ),
+          child: ListenableBuilder(
+            listenable: _seek,
+            builder: (context, _) => FadePresence(
+              scaleFrom: .9,
+              child: _seek.dragging
+                  ? IgnorePointer(
+                      child: Center(child: _seekBubble(_seek.value!)),
+                    )
+                  : null,
             ),
           ),
+        ),
         Positioned(
           left: left,
           right: right,
@@ -858,9 +871,9 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
                         horizontal: 16,
                         vertical: 10,
                       ),
-                      decoration: BoxDecoration(
+                      decoration: ShapeDecoration(
                         color: Colors.black.withValues(alpha: .72),
-                        borderRadius: BorderRadius.circular(12),
+                        shape: smoothShape(AppRadius.control),
                       ),
                       child: Text(
                         _hint,
@@ -880,7 +893,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
             right: right + 12,
             child: Material(
               color: const Color(0xE6322424),
-              borderRadius: BorderRadius.circular(10),
+              shape: smoothShape(10),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
                 child: Row(
@@ -971,9 +984,9 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
 
   Widget _seekBubble(double value) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-    decoration: BoxDecoration(
+    decoration: ShapeDecoration(
       color: Colors.black.withValues(alpha: .5),
-      borderRadius: BorderRadius.circular(12),
+      shape: smoothShape(AppRadius.control),
     ),
     child: Text.rich(
       TextSpan(
@@ -998,6 +1011,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
     child: PlaybackProgressBuilder(
       player: _session.player,
       active: _chromeShown,
+      preview: _seek,
       builder: _progressBar,
     ),
   );
@@ -1010,10 +1024,11 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
     final max = duration.inMilliseconds > 0
         ? duration.inMilliseconds.toDouble()
         : 1.0;
-    final position = (_seekValue ?? state.position.inMilliseconds.toDouble())
+    final position = (_seek.value ?? state.position.inMilliseconds.toDouble())
         .clamp(0.0, max);
-    final dragging = _dragging;
+    final dragging = _seek.dragging;
     final colors = Theme.of(context).colorScheme;
+    final skip = skipTrackFractions(session.skipRange, duration);
     return SliderTheme(
       data: SliderTheme.of(context).copyWith(
         trackHeight: dragging ? 6 : 3,
@@ -1026,7 +1041,11 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
           enabledThumbRadius: dragging ? 10 : 6,
         ),
         overlayShape: SliderComponentShape.noOverlay,
-        trackShape: const RoundedRectSliderTrackShape(),
+        trackShape: SkipProgressTrackShape(
+          introFraction: skip.intro,
+          outroFraction: skip.outro,
+          markerColor: colors.primaryFixedDim.withValues(alpha: .72),
+        ),
       ),
       child: ContainedSlider(
         slider: Slider(
@@ -1040,31 +1059,14 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
               formatClock(Duration(milliseconds: value.round())),
           onChangeStart: seekable
               ? (value) {
-                  _seekTimer?.cancel();
-                  _seekTarget = null;
-                  setState(() {
-                    _dragging = true;
-                    _seekValue = value;
-                  });
+                  _idleTimer?.cancel();
+                  _seek.begin(value);
                 }
               : null,
-          onChanged: seekable
-              ? (value) => setState(() => _seekValue = value)
-              : null,
+          onChanged: seekable ? _seek.update : null,
           onChangeEnd: (value) {
-            _dragging = false;
-            _wake();
-            if (seekable) {
-              _seekTarget = value;
-              _seekTimer?.cancel();
-              _seekTimer = Timer(const Duration(seconds: 2), () {
-                if (mounted) setState(_endSeek);
-              });
-              unawaited(session.seekTo(Duration(milliseconds: value.round())));
-              setState(() {});
-            } else {
-              setState(_endSeek);
-            }
+            _seek.finish(value);
+            setState(_wake);
           },
         ),
       ),
@@ -1077,7 +1079,7 @@ class _PortraitPlayerPageState extends State<PortraitPlayerPage>
     final status = _status(drama);
     return Material(
       color: Colors.white.withValues(alpha: .14),
-      borderRadius: BorderRadius.circular(12),
+      shape: smoothShape(AppRadius.control),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: _openEpisodes,
@@ -1203,11 +1205,13 @@ class EpisodeSheet extends StatefulWidget {
 class _EpisodeSheetState extends State<EpisodeSheet> {
   final _selected = <int>{};
   bool _selecting = false;
+  int _toolbarGeneration = 0;
 
   PlaybackSession get _session => widget.session;
 
   void _select(bool selecting) => setState(() {
     _selecting = selecting;
+    _toolbarGeneration++;
     _selected.clear();
   });
 
@@ -1223,61 +1227,92 @@ class _EpisodeSheetState extends State<EpisodeSheet> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SheetHeader(
-            children: _selecting
-                ? [
-                    Expanded(
-                      child: Text(
-                        tr('已选 {0} 集', [_selected.length]),
-                        style: sheetTitle,
-                      ),
+          AnimatedSize(
+            duration: Motion.of(context, Motion.short),
+            curve: Motion.standard,
+            alignment: Alignment.topCenter,
+            child: AnimatedSwitcher(
+              duration: Motion.of(context, Motion.short),
+              switchInCurve: Motion.enter,
+              switchOutCurve: Motion.exit,
+              transitionBuilder: (child, animation) {
+                final active = child.key == ValueKey(_toolbarGeneration);
+                return IgnorePointer(
+                  ignoring: !active,
+                  child: ExcludeFocus(
+                    excluding: !active,
+                    child: ExcludeSemantics(
+                      excluding: !active,
+                      child: FadeTransition(opacity: animation, child: child),
                     ),
-                    TextButton(
-                      onPressed: () => _select(false),
-                      child: Text(tr('取消')),
-                    ),
-                    TextButton(
-                      onPressed: () => setState(() {
-                        all
-                            ? _selected.clear()
-                            : _selected.addAll(
-                                List.generate(episodes.length, (i) => i),
-                              );
-                      }),
-                      child: Text(all ? tr('取消全选') : tr('全选')),
-                    ),
-                    FilledButton(
-                      onPressed: _selected.isEmpty
-                          ? null
-                          : () {
-                              final indexes = _selected.toList()..sort();
-                              Navigator.pop(context);
-                              widget.onDownload(indexes);
-                            },
-                      child: Text(tr('下载')),
-                    ),
-                  ]
-                : [
-                    Expanded(child: Text(tr('选集'), style: sheetTitle)),
-                    if (widget.canDownload)
-                      IconButton(
-                        onPressed: () => _select(true),
-                        icon: const Icon(Icons.download_rounded),
-                        tooltip: tr('下载选集'),
-                      ),
-                    IconButton(
-                      onPressed: () => Navigator.pop(context),
-                      icon: const Icon(Icons.close_rounded),
-                      tooltip: tr('关闭'),
-                    ),
-                  ],
+                  ),
+                );
+              },
+              child: SheetHeader(
+                key: ValueKey(_toolbarGeneration),
+                children: _selecting
+                    ? [
+                        Expanded(
+                          child: Text(
+                            tr('已选 {0} 集', [_selected.length]),
+                            style: sheetTitle,
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => _select(false),
+                          child: Text(tr('取消')),
+                        ),
+                        TextButton(
+                          onPressed: () => setState(() {
+                            all
+                                ? _selected.clear()
+                                : _selected.addAll(
+                                    List.generate(episodes.length, (i) => i),
+                                  );
+                          }),
+                          child: Text(all ? tr('取消全选') : tr('全选')),
+                        ),
+                        FilledButton(
+                          onPressed: _selected.isEmpty
+                              ? null
+                              : () {
+                                  final indexes = _selected.toList()..sort();
+                                  Navigator.pop(context);
+                                  widget.onDownload(indexes);
+                                },
+                          child: Text(tr('下载')),
+                        ),
+                      ]
+                    : [
+                        Expanded(child: Text(tr('选集'), style: sheetTitle)),
+                        if (widget.canDownload)
+                          IconButton(
+                            onPressed: () => _select(true),
+                            icon: const Icon(Icons.download_rounded),
+                            tooltip: tr('下载选集'),
+                          ),
+                        IconButton(
+                          onPressed: () => Navigator.pop(context),
+                          icon: const Icon(Icons.close_rounded),
+                          tooltip: tr('关闭'),
+                        ),
+                      ],
+              ),
+            ),
           ),
           Expanded(
             child: ListenableBuilder(
               listenable: _session,
               builder: (context, _) => EpisodeGrid(
-                header: !_selecting && _session.detail.seasons.isNotEmpty
-                    ? _seasonBar(context)
+                header: _session.detail.seasons.isNotEmpty
+                    ? AnimatedSize(
+                        duration: Motion.of(context, Motion.short),
+                        curve: Motion.standard,
+                        alignment: Alignment.topCenter,
+                        child: _selecting
+                            ? const SizedBox.shrink()
+                            : _seasonBar(context),
+                      )
                     : null,
                 episodes: episodes,
                 current: _session.index,
@@ -1309,7 +1344,7 @@ class _EpisodeSheetState extends State<EpisodeSheet> {
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
       child: Material(
         color: colors.surfaceContainerHighest.withValues(alpha: .55),
-        borderRadius: BorderRadius.circular(12),
+        shape: smoothShape(AppRadius.control),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: () {
@@ -1398,7 +1433,7 @@ class SeasonSheet extends StatelessWidget {
                   color: current
                       ? colors.primaryContainer
                       : colors.surfaceContainerHighest.withValues(alpha: .55),
-                  borderRadius: BorderRadius.circular(14),
+                  shape: smoothShape(AppRadius.item),
                   clipBehavior: Clip.antiAlias,
                   child: InkWell(
                     onTap: current

@@ -6,6 +6,7 @@ import 'app_language.dart';
 import 'core_bridge.dart';
 import 'local_store.dart';
 import 'models.dart';
+import 'native_messages.dart';
 
 class DownloadBatchResult {
   const DownloadBatchResult({
@@ -20,7 +21,7 @@ class DownloadBatchResult {
             .whereType<String>()
             .toList(),
         failures: (data['failures'] as Map? ?? {}).map(
-          (key, value) => MapEntry('$key', '$value'),
+          (key, value) => MapEntry('$key', localizeNativeMessage('$value')),
         ),
       );
 }
@@ -50,6 +51,19 @@ class DownloadedDrama {
 
 bool _listed(DownloadJob job) => job.state != 'removing';
 
+({int pending, int downloaded}) downloadCounts(Iterable<DownloadJob> jobs) {
+  var pending = 0;
+  final downloaded = <String>{};
+  for (final job in jobs) {
+    if (job.completed) {
+      downloaded.add(job.drama.id);
+    } else if (_listed(job)) {
+      pending++;
+    }
+  }
+  return (pending: pending, downloaded: downloaded.length);
+}
+
 List<DownloadJob> pendingDownloads(Iterable<DownloadJob> jobs) =>
     [
       for (final job in jobs)
@@ -70,24 +84,30 @@ List<DownloadedDrama> downloadedDramas(Iterable<DownloadJob> jobs) {
       pending[id] = (pending[id] ?? 0) + 1;
     }
   }
-  int latest(List<DownloadJob> rows) =>
-      rows.map((job) => job.created).reduce(max);
-  final groups = completed.entries.toList()
-    ..sort((a, b) => latest(b.value).compareTo(latest(a.value)));
+  final groups = [
+    for (final rows in completed.values)
+      (
+        rows: rows,
+        latest: rows.reduce((a, b) => b.created > a.created ? b : a),
+      ),
+  ]..sort((a, b) => b.latest.created.compareTo(a.latest.created));
   return [
-    for (final MapEntry(key: id, value: rows) in groups)
+    for (final (:latest, :rows) in groups)
       DownloadedDrama(
-        rows.reduce((a, b) => b.created > a.created ? b : a).drama,
+        latest.drama,
         rows..sort((a, b) => a.episode.number.compareTo(b.episode.number)),
-        pending[id] ?? 0,
+        pending[latest.drama.id] ?? 0,
       ),
   ];
 }
 
-List<SourceSite> downloadSources(Iterable<DownloadJob> jobs) => [
-  for (final site in SourceSite.values)
-    if (jobs.any((job) => job.drama.source == site.id)) site,
-];
+List<SourceSite> downloadSources(Iterable<DownloadJob> jobs) {
+  final ids = {for (final job in jobs) job.drama.source};
+  return [
+    for (final site in SourceSite.values)
+      if (ids.contains(site.id)) site,
+  ];
+}
 
 ({Set<int> downloaded, Set<int> downloading}) downloadMarks(
   Iterable<DownloadJob> jobs,

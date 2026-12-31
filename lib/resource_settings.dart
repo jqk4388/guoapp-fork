@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -15,12 +15,14 @@ class ResourceSettings {
     this.downloadConcurrency = 2,
     this.downloadBySource = false,
     this.filterHlsAds = true,
+    this.playbackCacheMiB = defaultPlaybackCacheMiB,
     this.warning = '',
     this.systemProxyStatus = '',
     this.sourceProxies = const {},
   });
+  static const defaultPlaybackCacheMiB = 512;
   final String proxyMode, proxyUrl, moduleToken, warning, systemProxyStatus;
-  final int catalogConcurrency, downloadConcurrency;
+  final int catalogConcurrency, downloadConcurrency, playbackCacheMiB;
   final bool downloadBySource, filterHlsAds;
   final Map<String, SourceProxy> sourceProxies;
 
@@ -33,6 +35,8 @@ class ResourceSettings {
         downloadConcurrency: intValue(data['downloadConcurrency']),
         downloadBySource: data['downloadBySource'] == true,
         filterHlsAds: data['filterHlsAds'] != false,
+        playbackCacheMiB:
+            data['playbackCacheMiB'] as int? ?? defaultPlaybackCacheMiB,
         warning: data['warning'] as String? ?? '',
         systemProxyStatus: data['systemProxyStatus'] as String? ?? '',
         sourceProxies: {
@@ -54,6 +58,7 @@ class ResourceSettings {
     int? downloadConcurrency,
     bool? downloadBySource,
     bool? filterHlsAds,
+    int? playbackCacheMiB,
     Map<String, SourceProxy>? sourceProxies,
   }) => ResourceSettings(
     proxyMode: proxyMode ?? this.proxyMode,
@@ -63,6 +68,7 @@ class ResourceSettings {
     downloadConcurrency: downloadConcurrency ?? this.downloadConcurrency,
     downloadBySource: downloadBySource ?? this.downloadBySource,
     filterHlsAds: filterHlsAds ?? this.filterHlsAds,
+    playbackCacheMiB: playbackCacheMiB ?? this.playbackCacheMiB,
     warning: warning,
     systemProxyStatus: systemProxyStatus,
     sourceProxies: sourceProxies ?? this.sourceProxies,
@@ -85,6 +91,7 @@ class ResourceSettings {
     'downloadConcurrency': downloadConcurrency,
     'downloadBySource': downloadBySource,
     'filterHlsAds': filterHlsAds,
+    'playbackCacheMiB': playbackCacheMiB,
     'sourceProxies': {
       for (final MapEntry(:key, :value) in sourceProxies.entries)
         key: {'mode': value.mode, if (value.mode == 'manual') 'url': value.url},
@@ -99,62 +106,112 @@ class SourceProxy {
 
 class SystemProxyMonitor with WidgetsBindingObserver {
   SystemProxyMonitor._(
-    this.update, {
-    this.interval = _defaultInterval,
-    Future<Map<String, dynamic>?> Function()? readProxy,
-  }) : _readProxy = readProxy ?? _defaultReadProxy;
+    this._update, {
+    required this.interval,
+    required this._debounceDuration,
+    required this._readProxy,
+    required this._resetNetwork,
+  });
 
   static const _defaultInterval = Duration(seconds: 60);
-  final Future<void> Function(Map<String, dynamic>) update;
-  final Duration interval;
-  final Future<Map<String, dynamic>?> Function() _readProxy;
+  static const _proxyChanges = MethodChannel('duanju/system_proxy');
+  static const _networkChanges = MethodChannel('duanju/network_changes');
+  static const _initialWait = Duration(seconds: 1);
   static SystemProxyMonitor? _current;
+
+  final Future<bool> Function(Map<String, dynamic>) _update;
+  final Future<Map<String, dynamic>?> Function()? _readProxy;
+  final Future<void> Function(String reason)? _resetNetwork;
+  final Duration interval;
+  final Duration _debounceDuration;
+  final _initialRefresh = Completer<void>();
   Timer? _timer;
+  Timer? _debounce;
+  final _desktop = switch (defaultTargetPlatform) {
+    TargetPlatform.windows ||
+    TargetPlatform.linux ||
+    TargetPlatform.macOS => true,
+    _ => false,
+  };
+  AppLifecycleState? _state;
+  bool get _foreground =>
+      _current == this &&
+      (_state == null ||
+          _state == AppLifecycleState.resumed ||
+          (_desktop && _state == AppLifecycleState.inactive));
+
   bool _reading = false;
+  bool _pending = false;
+  String? _resetReason;
 
   static Future<Map<String, dynamic>?> _defaultReadProxy() =>
       const MethodChannel(
         'duanju/device',
       ).invokeMapMethod<String, dynamic>('systemProxy');
 
-  static void start(Future<void> Function(Map<String, dynamic>) update) {
-    if (!Platform.isAndroid && !Platform.isIOS && !Platform.isMacOS) return;
-    _start(update);
+  static Future<void> start(
+    Future<bool> Function(Map<String, dynamic>) update, {
+    required Future<void> Function(String reason) resetNetwork,
+  }) async {
+    final readsProxy = switch (defaultTargetPlatform) {
+      TargetPlatform.android ||
+      TargetPlatform.iOS ||
+      TargetPlatform.macOS => true,
+      _ => false,
+    };
+    final monitor = SystemProxyMonitor._(
+      update,
+      interval: _defaultInterval,
+      debounceDuration: const Duration(milliseconds: 250),
+      readProxy: readsProxy ? _defaultReadProxy : null,
+      resetNetwork: resetNetwork,
+    ).._start();
+    if (readsProxy && monitor._foreground) {
+      await monitor._initialRefresh.future.timeout(
+        _initialWait,
+        onTimeout: () {},
+      );
+    }
   }
 
   @visibleForTesting
   static SystemProxyMonitor startForTesting(
-    Future<void> Function(Map<String, dynamic>) update, {
+    Future<Object?> Function(Map<String, dynamic>) update, {
     Duration interval = _defaultInterval,
     Future<Map<String, dynamic>?> Function()? readProxy,
-  }) => _start(update, interval: interval, readProxy: readProxy);
+    Future<void> Function(String reason)? resetNetwork,
+  }) => SystemProxyMonitor._(
+    (proxy) async => await update(proxy) == true,
+    interval: interval,
+    debounceDuration: Duration.zero,
+    readProxy: readProxy ?? _defaultReadProxy,
+    resetNetwork: resetNetwork,
+  ).._start();
 
-  static SystemProxyMonitor _start(
-    Future<void> Function(Map<String, dynamic>) update, {
-    Duration interval = _defaultInterval,
-    Future<Map<String, dynamic>?> Function()? readProxy,
-  }) {
+  void _start() {
     stop();
-    final monitor = SystemProxyMonitor._(
-      update,
-      interval: interval,
-      readProxy: readProxy,
-    );
-    _current = monitor;
-    WidgetsBinding.instance.addObserver(monitor);
-    final state = WidgetsBinding.instance.lifecycleState;
-    if (state == null || state == AppLifecycleState.resumed) {
-      monitor._startTimer();
+    _current = this;
+    WidgetsBinding.instance.addObserver(this);
+    _networkChanges.setMethodCallHandler(_onChange);
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      _proxyChanges.setMethodCallHandler(_onChange);
     }
-    unawaited(monitor.refresh());
-    return monitor;
+    _state = WidgetsBinding.instance.lifecycleState;
+    if (_foreground && _readProxy != null) {
+      _startTimer();
+      unawaited(refresh());
+    }
   }
 
   static void stop() {
     final current = _current;
     if (current == null) return;
     _current = null;
-    current._stopTimer();
+    _networkChanges.setMethodCallHandler(null);
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      _proxyChanges.setMethodCallHandler(null);
+    }
+    current._pause();
     WidgetsBinding.instance.removeObserver(current);
   }
 
@@ -162,21 +219,62 @@ class SystemProxyMonitor with WidgetsBindingObserver {
   bool get polling => _timer?.isActive ?? false;
 
   void _startTimer() {
-    _timer ??= Timer.periodic(interval, (_) => unawaited(refresh()));
+    if (_readProxy == null) return;
+    _timer ??= Timer.periodic(interval, (_) {
+      if (!_reading && !_pending) unawaited(refresh());
+    });
   }
 
-  void _stopTimer() {
+  void _pause() {
     _timer?.cancel();
     _timer = null;
+    _debounce?.cancel();
+    _debounce = null;
+    if (!_initialRefresh.isCompleted) _initialRefresh.complete();
+  }
+
+  Future<void> _onChange(MethodCall call) async {
+    if (call.method != 'changed' || _current != this) return;
+    _resetReason = 'network_changed';
+    _scheduleRefresh();
+  }
+
+  void _scheduleRefresh() {
+    if (!_foreground) return;
+    _pending = true;
+    _debounce?.cancel();
+    _debounce = Timer(_debounceDuration, () {
+      _debounce = null;
+      unawaited(refresh());
+    });
   }
 
   Future<void> refresh() async {
-    if (_reading) return;
+    if (!_foreground) return;
+    _pending = true;
+    if (_reading || _debounce != null) return;
     _reading = true;
     try {
-      final result = await _readProxy();
-      if (result != null) await update(result);
-    } catch (_) {
+      while (_foreground && _pending && _debounce == null) {
+        _pending = false;
+        var changed = false;
+        try {
+          final proxy = await _readProxy?.call().timeout(
+            const Duration(seconds: 3),
+          );
+          if (!_foreground || _pending) continue;
+          if (proxy != null) changed = await _update(proxy);
+        } catch (_) {}
+        if (!_foreground || _pending) continue;
+        if (!_initialRefresh.isCompleted) _initialRefresh.complete();
+        final reason = _resetReason;
+        _resetReason = null;
+        if (reason != null && !changed) {
+          try {
+            await _resetNetwork?.call(reason);
+          } catch (_) {}
+        }
+      }
     } finally {
       _reading = false;
     }
@@ -184,15 +282,25 @@ class SystemProxyMonitor with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    switch (state) {
-      case AppLifecycleState.resumed:
-        _startTimer();
-        unawaited(refresh());
-      case AppLifecycleState.inactive:
-      case AppLifecycleState.hidden:
-      case AppLifecycleState.paused:
-      case AppLifecycleState.detached:
-        _stopTimer();
+    if (_current != this || state == _state) return;
+    final wasForeground = _foreground;
+    final previous = _state;
+    _state = state;
+    if (!_foreground) {
+      _pause();
+    } else if (!wasForeground) {
+      _startTimer();
+      if (!_desktop ||
+          previous == AppLifecycleState.hidden ||
+          previous == AppLifecycleState.paused) {
+        _resetReason ??= 'resumed';
+      }
+      if (_resetReason != null || _readProxy != null) _scheduleRefresh();
+    } else if (previous == AppLifecycleState.inactive &&
+        _readProxy != null &&
+        !_pending &&
+        !_reading) {
+      _scheduleRefresh();
     }
   }
 }

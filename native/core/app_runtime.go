@@ -72,7 +72,11 @@ type LibraryDrama struct {
 }
 
 type nativeInput struct {
+	started         time.Time
+	privacyEpoch    uint64
+	Diagnostics     []diagnosticEvent       `json:"diagnostics"`
 	Message         string                  `json:"message"`
+	Reason          string                  `json:"reason"`
 	SystemProxy     nativeSystemProxy       `json:"systemProxy"`
 	Settings        nativeResourceSettings  `json:"settings"`
 	JobIDs          []string                `json:"jobIds"`
@@ -91,10 +95,12 @@ type nativeInput struct {
 	Page            int                     `json:"page"`
 	Query           string                  `json:"query"`
 	Category        string                  `json:"category"`
+	AllCategories   bool                    `json:"allCategories"`
 	Drama           LibraryDrama            `json:"drama"`
 	Chapter         Chapter                 `json:"chapter"`
 	Index           int                     `json:"index"`
 	Quality         int                     `json:"quality"`
+	QueueManaged    bool                    `json:"queueManaged,omitempty"`
 	Session         string                  `json:"session"`
 	Sequence        int64                   `json:"sequence"`
 	Force           bool                    `json:"force"`
@@ -108,16 +114,29 @@ type nativeInput struct {
 	Token           string                  `json:"token"`
 	Incognito       string                  `json:"incognito"`
 	Clear           bool                    `json:"clear"`
+
+	IndexURL          string `json:"indexUrl"`
+	Revision          string `json:"revision"`
+	AllowSourceChange bool   `json:"allowSourceChange"`
 }
 
 type nativeCatalogResult struct {
-	Items       []LibraryDrama `json:"items"`
-	HasMore     bool           `json:"hasMore"`
-	Page        int            `json:"page"`
-	Warning     string         `json:"warning,omitempty"`
-	LocalSearch bool           `json:"localSearch"`
-	Fresh       bool           `json:"fresh"`
+	Items       []LibraryDrama    `json:"items"`
+	HasMore     bool              `json:"hasMore"`
+	Page        int               `json:"page"`
+	Warning     string            `json:"warning,omitempty"`
+	LocalSearch bool              `json:"localSearch"`
+	Fresh       bool              `json:"fresh"`
+	CoverPaths  map[string]string `json:"coverPaths,omitempty"`
 	saveError   error
+}
+
+type nativeEnvelope struct {
+	OK      bool       `json:"ok"`
+	Data    any        `json:"data,omitempty"`
+	Error   string     `json:"error,omitempty"`
+	Code    string     `json:"code,omitempty"`
+	RetryAt *time.Time `json:"retryAt,omitempty"`
 }
 
 type nativePlan struct {
@@ -140,38 +159,60 @@ type nativePlan struct {
 	RouteCount      int               `json:"routeCount"`
 }
 
+type nativeSearchEntry struct {
+	title string
+	desc  string
+	tags  []string
+	text  string
+}
+
 type nativeEngine struct {
-	settingsMu          sync.Mutex
-	settings            nativeResourceSettings
-	readMu              sync.Mutex
-	reads               map[string]nativeReadRequest
-	readCount           int
-	work                map[string]bool
-	downloads           *nativeDownloads
-	downloader          *Downloader
-	directory           string
-	cacheDirectory      string
-	defaultDownloads    string
-	mu                  sync.Mutex
-	installIDMu         sync.Mutex
-	catalogs            map[string][]LibraryDrama
-	catalogStates       map[string]nativeCatalogState
-	categoryOptions     map[string][]Category
-	categoryVersions    map[string]string
-	providerStates      map[string]json.RawMessage
-	providerStatesSaved []byte
-	recommendations     map[string]nativeRecommendationState
-	incognitoSources    map[string]bool
-	catalogSaveError    error
-	covers              *nativeCoverCache
-	stream              *nativeStreamServer
-	cast                nativeCast
-	playbacks           map[string]nativePlaybackChoice
-	playbackMu          sync.Mutex
-	playbackSequence    int64
-	playbackCancel      context.CancelFunc
-	sourceCatalogMu     sync.Mutex
-	sourceCatalogs      map[string]chan struct{}
+	moduleIndexes         moduleIndexCache
+	moduleTransport       http.RoundTripper
+	modulePreviews        map[string]modulePreview
+	settingsMu            sync.Mutex
+	settings              nativeResourceSettings
+	readMu                sync.Mutex
+	reads                 map[string]nativeReadRequest
+	readCount             int
+	work                  map[string]bool
+	downloads             *nativeDownloads
+	downloader            *Downloader
+	directory             string
+	cacheDirectory        string
+	videoCache            *videoCache
+	defaultDownloads      string
+	mu                    sync.Mutex
+	installIDMu           sync.Mutex
+	catalogs              map[string][]LibraryDrama
+	sharedCatalogs        map[string]bool
+	catalogIndex          map[string]map[string]int
+	catalogStates         map[string]nativeCatalogState
+	categoryOptions       map[string][]Category
+	categoryVersions      map[string]string
+	providerStates        map[string]json.RawMessage
+	providerStatesSaved   []byte
+	recommendations       map[string]nativeRecommendationState
+	incognitoSources      map[string]bool
+	catalogSaveError      error
+	catalogSaveErrVersion uint64
+	catalogDiskVersion    uint64
+	catalogWrittenVersion uint64
+	catalogWriteMu        sync.Mutex
+	catalogFlushMu        sync.Mutex
+	catalogFlushToken     uint64
+	catalogFlushTimer     *time.Timer
+	searchCacheMu         sync.RWMutex
+	searchCache           map[string]nativeSearchEntry
+	covers                *nativeCoverCache
+	stream                *nativeStreamServer
+	cast                  nativeCast
+	playbacks             map[string]nativePlaybackChoice
+	playbackMu            sync.Mutex
+	playbackSequence      int64
+	playbackCancel        context.CancelFunc
+	sourceCatalogMu       sync.Mutex
+	sourceCatalogs        map[string]chan struct{}
 }
 
 var nativeState struct {
@@ -276,6 +317,7 @@ func newNativeEngine(directory, cache, downloads string) (*nativeEngine, error) 
 	router.record = d.recordDiagnostic
 	transport := newCoreTransport(router.proxy, cfg.InsecureTLS)
 	cdn := newCDNTransport(transport, newDNSResolver(transport))
+	cdn.record = d.recordDiagnostic
 	d.client = &http.Client{Transport: newHuangguoBrowserTransport(cdn, d), Timeout: 45 * time.Second,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
@@ -290,45 +332,66 @@ func newNativeEngine(directory, cache, downloads string) (*nativeEngine, error) 
 	if filepath.IsAbs(downloads) {
 		engine.defaultDownloads = filepath.Clean(downloads)
 	}
+	engine.moduleTransport = newCoreTransport(nil, false)
 	d.loadModules()
+	engine.videoCache = newVideoCache(cache)
 	engine.loadResourceSettings()
-	d.loadRankingCache()
-	engine.loadCatalogCache()
 	engine.covers = newNativeCoverCache(cache, d)
-	engine.downloads = newNativeDownloads(engine)
+	var initGroup sync.WaitGroup
+	initGroup.Add(3)
+	go func() {
+		defer initGroup.Done()
+		d.loadRankingCache()
+	}()
+	go func() {
+		defer initGroup.Done()
+		engine.loadCatalogCache()
+	}()
+	go func() {
+		defer initGroup.Done()
+		engine.downloads = newNativeDownloads(engine)
+	}()
+	initGroup.Wait()
+	go engine.covers.scan()
 	return engine, nil
 }
 
 func NativeRequest(raw string) (result string) {
+	input := nativeInput{privacyEpoch: diagnosticEpoch.Load(), started: time.Now()}
 	defer func() {
 		if recover() != nil {
 			result = `{"ok":false,"error":"本地核心处理失败，请重试"}`
+			recordNativePanic(input)
 		}
 	}()
-	input := nativeInput{Settings: defaultResourceSettings()}
+	input.Settings = defaultResourceSettings()
 	if len(raw) > 1<<20 || json.Unmarshal([]byte(raw), &input) != nil {
 		return `{"ok":false,"error":"请求格式无效"}`
 	}
 	data, err := nativeDispatch(input)
-	envelope := map[string]any{"ok": err == nil}
+	envelope := nativeEnvelope{OK: err == nil}
 	if err != nil {
-		envelope["error"] = PublicError(err).Error()
+		envelope.Error = PublicError(err).Error()
+		if errors.Is(err, errUnknownModuleCapability) {
+			envelope.Code = "unsupported_module_capability"
+		}
 		if errors.Is(err, errNativeLocalFile) {
-			envelope["code"] = "local_media"
+			envelope.Code = "local_media"
 		}
 		if errors.Is(err, ErrSourceLogin) {
-			envelope["code"] = "source_login"
+			envelope.Code = "source_login"
 		}
 		if errors.Is(err, ErrSourceUnavailable) {
-			envelope["code"] = "source_unavailable"
+			envelope.Code = "source_unavailable"
 		}
 		var backoff *RequestBackoff
 		if errors.As(err, &backoff) {
-			envelope["code"] = "source_blocked"
-			envelope["retryAt"] = backoff.until
+			envelope.Code = "source_blocked"
+			until := backoff.until
+			envelope.RetryAt = &until
 		}
 	} else {
-		envelope["data"] = data
+		envelope.Data = data
 	}
 	body, marshalErr := json.Marshal(envelope)
 	if marshalErr != nil {
@@ -337,28 +400,39 @@ func NativeRequest(raw string) (result string) {
 	return string(body)
 }
 
+func nativeRequestEngine(input nativeInput) (*nativeEngine, error) {
+	nativeState.Lock()
+	defer nativeState.Unlock()
+	if input.Action == "initialize" && nativeState.engine == nil {
+		engine, err := newNativeEngine(input.Directory, input.Cache, input.Downloads)
+		if err != nil {
+			return nil, err
+		}
+		nativeState.engine = engine
+	}
+	if nativeState.engine == nil {
+		return nil, errors.New("应用核心尚未就绪，请重新打开应用")
+	}
+	return nativeState.engine, nil
+}
+
 func nativeDispatch(input nativeInput) (any, error) {
+	if input.started.IsZero() {
+		input.privacyEpoch = diagnosticEpoch.Load()
+		input.started = time.Now()
+	}
 	if err := nativeAuthorizeInput(input); err != nil {
 		return nil, err
 	}
-	nativeState.Lock()
-	if input.Action == "initialize" {
-		if nativeState.engine == nil {
-			engine, err := newNativeEngine(input.Directory, input.Cache, input.Downloads)
-			if err != nil {
-				nativeState.Unlock()
-				return nil, err
-			}
-			nativeState.engine = engine
-		}
-		engine := nativeState.engine
-		nativeState.Unlock()
-		return map[string]any{"version": "0.2.17", "standalone": true, "sources": engine.sourceList()}, nil
+	engine, err := nativeRequestEngine(input)
+	if err != nil {
+		return nil, err
 	}
-	engine := nativeState.engine
-	nativeState.Unlock()
-	if engine == nil {
-		return nil, errors.New("应用核心尚未就绪，请重新打开应用")
+	switch input.Action {
+	case "initialize":
+		return map[string]any{"version": "0.2.17", "standalone": true, "sources": engine.sourceList()}, nil
+	case "recordVideoDiagnostic", "recordDiagnostics", "clearDiagnostics":
+		return true, engine.downloader.handleDiagnostics(input)
 	}
 	if validIncognitoMode(input.Incognito) {
 		engine.syncIncognito(input.Incognito, input.Action == "setIncognito" && input.Clear)
@@ -390,20 +464,16 @@ func nativeDispatch(input nativeInput) (any, error) {
 		ctx = work
 	}
 	switch input.Action {
-	case "recordVideoDiagnostic":
-		if engine.downloader == nil || engine.downloader.diagnostics == nil ||
-			engine.downloader.incognitoMode() == "all" ||
-			(input.Source != "" && engine.downloader.isIncognito(input.Source)) {
-			return true, nil
-		}
-		message := Truncate(redactErrorString(input.Message), 4096)
-		return true, engine.downloader.diagnostics.write(diagnosticEvent{
-			Event: "video.decoder", Level: "info", Source: input.Source, Message: message,
-		})
 	case "updateSystemProxy":
-		return true, engine.updateSystemProxy(input.SystemProxy)
+		changed, err := engine.updateSystemProxy(input.SystemProxy)
+		return map[string]bool{"changed": changed}, err
 	case "resetNetwork":
 		engine.resetNetwork()
+		reason := input.Reason
+		if reason != "network_changed" && reason != "resumed" {
+			reason = "manual"
+		}
+		engine.downloader.recordDiagnostic(diagnosticEvent{Event: "network.reset", Level: "info", Message: "reason=" + reason})
 		return true, nil
 	case "resourceSettings":
 		return engine.resourceSettings(), nil
@@ -426,11 +496,11 @@ func nativeDispatch(input nativeInput) (any, error) {
 		items, err := engine.modules()
 		return map[string]any{"items": items}, err
 	case "moduleIndex":
-		return engine.moduleStore(ctx)
+		return engine.moduleStore(ctx, input.IndexURL)
 	case "prepareModule":
-		return engine.prepareModule(ctx, input.File, input.URL, input.Source, input.Bundled)
+		return engine.prepareModule(ctx, input.File, input.URL, input.Source, input.Bundled, input.IndexURL, input.Revision)
 	case "installModule":
-		return engine.installModule(input.Token)
+		return engine.installModule(input.Token, input.AllowSourceChange)
 	case "uninstallModule":
 		return engine.uninstallModule(input.Source)
 	case "updateBundledModules":
@@ -500,7 +570,7 @@ func nativeDispatch(input nativeInput) (any, error) {
 		if !ValidNativeCategory(canonicalProviderSource(input.Source), input.Category) {
 			return nil, errors.New("内容分类无效")
 		}
-		return engine.nativeCached(nativeCatalogKey(input.Source, input.Category)), nil
+		return engine.nativeCached(nativeCatalogKey(input.Source, input.Category), input.AllCategories && input.Category == ""), nil
 	case "categories":
 		items, err := engine.nativeCategories(ctx, input.Source, input.Force)
 		return map[string]any{"items": items}, err
@@ -557,7 +627,12 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 		return nativeCatalogResult{}, errors.New("请选择有效站源")
 	}
 	category := strings.TrimSpace(input.Category)
-	if !ValidNativeCategory(source, category) {
+	query := strings.TrimSpace(input.Query)
+	if query != "" {
+		if !ValidNativeSearchCategory(source, category) {
+			return nativeCatalogResult{}, errors.New("搜索分类无效")
+		}
+	} else if !ValidNativeCategory(source, category) {
 		return nativeCatalogResult{}, errors.New("内容分类无效")
 	}
 	cacheKey := nativeCatalogKey(source, category)
@@ -565,23 +640,34 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 		return nativeCatalogResult{}, err
 	}
 	page := max(1, input.Page)
-	query := strings.TrimSpace(input.Query)
 	if query == "" && !engine.downloader.isIncognito(source) {
 		if retried, err := engine.retryCatalogSave(); retried {
-			cached := engine.nativeCached(cacheKey)
+			cached := engine.nativeCached(cacheKey, false)
 			if err != nil || len(cached.Items) > 0 {
 				return cached, nil
 			}
 		}
 	}
 	if query == "" && page == 1 && !input.Force {
-		if cached := engine.nativeCached(cacheKey); cached.Fresh {
+		if cached := engine.readCatalogCache(cacheKey, false, true); cached.Fresh {
 			return cached, nil
 		}
 	}
 	d := engine.downloader
 	result := nativeCatalogResult{Items: []LibraryDrama{}, Page: page}
 	registered, hasProvider := d.provider(source)
+	if searcher, ok := providerAs[CategorySearcher](registered); ok && query != "" {
+		items, more, warning, err := searcher.SearchInCategory(ctx, page, query, category)
+		if err != nil {
+			return result, err
+		}
+		for _, drama := range items {
+			result.Items = append(result.Items, NativeNormalize(drama))
+		}
+		result.Warning, result.HasMore = warning, more
+		result.CoverPaths = engine.covers.cachedPaths(result.Items)
+		return result, nil
+	}
 	if searcher, ok := providerAs[WarningSearcher](registered); ok && query != "" {
 		items, more, warning, err := searcher.SearchWithWarning(ctx, page, query)
 		if err != nil {
@@ -591,6 +677,7 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 			result.Items = append(result.Items, NativeNormalize(drama))
 		}
 		result.Warning, result.HasMore = warning, more
+		result.CoverPaths = engine.covers.cachedPaths(result.Items)
 		return result, nil
 	}
 	if searcher, ok := providerAs[Searcher](registered); ok && query != "" {
@@ -602,23 +689,33 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 			result.Items = append(result.Items, NativeNormalize(drama))
 		}
 		result.HasMore = more
+		result.CoverPaths = engine.covers.cachedPaths(result.Items)
 		return result, nil
 	}
 	if query != "" {
 		engine.mu.Lock()
-		items := append([]LibraryDrama{}, engine.catalogs[source]...)
+		items := engine.shareCatalogLocked(source)
 		engine.mu.Unlock()
+		fields := strings.Fields(query)
+		words := make([]string, len(fields))
+		for index, word := range fields {
+			words[index] = NativeSearchText(word)
+		}
 		for _, item := range items {
-			text := NativeSearchText(item.Title + " " + item.Description + " " + strings.Join(item.Tags, " "))
+			text := engine.dramaSearchText(item)
 			matches := true
-			for _, word := range strings.Fields(query) {
-				matches = matches && strings.Contains(text, NativeSearchText(word))
+			for _, word := range words {
+				if !strings.Contains(text, word) {
+					matches = false
+					break
+				}
 			}
 			if matches {
 				result.Items = append(result.Items, item)
 			}
 		}
 		result.LocalSearch = true
+		result.CoverPaths = engine.covers.cachedPaths(result.Items)
 		return result, nil
 	}
 	unlock, lockErr := engine.lockSourceCatalog(ctx, source)
@@ -667,6 +764,7 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 		result.Items = append(result.Items, NativeNormalize(drama))
 	}
 	engine.saveCatalogCache(cacheKey, &result)
+	result.CoverPaths = engine.covers.cachedPaths(result.Items)
 	return result, nil
 }
 
@@ -719,6 +817,7 @@ func (engine *nativeEngine) nativeResolve(ctx context.Context, input nativeInput
 	}
 	choice := nativePlaybackChoices(media, input.Quality)
 	choice.source = SourceFromDramaID(task.DramaID)
+	choice.episode = videoEpisode(task)
 	if p, ok := engine.downloader.provider(choice.source); ok {
 		if danmaku, ok := providerAs[DanmakuProvider](p); ok {
 			if series, video, valid := danmaku.DanmakuIDs(task); valid {

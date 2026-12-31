@@ -15,7 +15,10 @@ import (
 
 type nativePreloadKey struct{}
 
-const nativePreloadLimit = 4 << 20
+const (
+	nativePreloadLimit      = 4 << 20
+	nativePreloadMediaLimit = 1 << 20
+)
 
 func (engine *nativeEngine) nativePreload(ctx context.Context, input nativeInput) (nativePlan, error) {
 	ctx = context.WithValue(ctx, BackgroundCatalogKey{}, true)
@@ -23,6 +26,17 @@ func (engine *nativeEngine) nativePreload(ctx context.Context, input nativeInput
 	plan, err := engine.nativeResolve(ctx, input)
 	if err != nil || plan.Local {
 		return plan, err
+	}
+	return engine.prepareNextStream(ctx, input, plan)
+}
+
+func (engine *nativeEngine) prepareNextStream(ctx context.Context, input nativeInput, plan nativePlan) (nativePlan, error) {
+	if err := ctx.Err(); err != nil {
+		engine.nativeReleasePlayback(plan.Session)
+		return nativePlan{}, err
+	}
+	if input.QueueManaged && plan.DecryptedURL == "" && strings.HasSuffix(plan.URL, ".mp4") {
+		return plan, nil
 	}
 	engine.mu.Lock()
 	choice, exists := engine.playbacks[plan.Session]
@@ -47,7 +61,7 @@ func (stream *nativeStreamServer) nativePrefetch(ctx context.Context, token, ent
 	if session == nil {
 		return 0
 	}
-	ctx, cancel := context.WithCancel(providerMediaContext(ctx, session.credentials))
+	ctx, cancel := context.WithCancel(providerMediaContext(withProxySource(ctx, session.source), session.credentials))
 	defer cancel()
 	stop := context.AfterFunc(session.ctx, cancel)
 	defer stop()
@@ -78,37 +92,42 @@ func (stream *nativeStreamServer) nativePrefetch(ctx context.Context, token, ent
 				return false
 			}
 			request.Header.Set("Referer", session.referer)
-			if !playlist {
-				request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", remaining-1))
+			fetchLimit := remaining
+			if !playlist && asset.transform == "" {
+				fetchLimit = min(remaining, nativePreloadMediaLimit)
+				request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", fetchLimit-1))
 			}
-			response, err := stream.downloader.doMediaRequest(request)
+			response, err := stream.videoRequest(session, asset, request)
 			if err != nil {
 				return false
 			}
-			body, readErr := io.ReadAll(io.LimitReader(response.Body, remaining+1))
-			response.Body.Close()
-			if readErr != nil || len(body) == 0 || int64(len(body)) > remaining ||
-				(response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent) {
+			var body []byte
+			var total int64
+			if asset.transform != "" {
+				body, err = readTransformedHLS(ctx, response, asset.transform, playlist, fetchLimit)
+				response.Body.Close()
+				if err != nil {
+					return false
+				}
+				total = int64(len(body))
+			} else {
+				body, total = readPreloadBody(response, fetchLimit, len(session.cencKey) == 0)
+			}
+			if len(body) == 0 {
 				return false
 			}
 			if response.Request != nil && response.Request.URL != nil {
 				asset.address = response.Request.URL.String()
 			}
 			asset.contentType = response.Header.Get("Content-Type")
-			asset.etag, asset.modified = response.Header.Get("ETag"), response.Header.Get("Last-Modified")
+			if asset.transform == "" {
+				asset.etag, asset.modified = response.Header.Get("ETag"), response.Header.Get("Last-Modified")
+			} else if !playlist {
+				asset.contentType = "video/mp2t"
+			}
 			playlist = playlist || strings.Contains(strings.ToLower(asset.contentType), "mpegurl") || bytes.HasPrefix(bytes.TrimSpace(body), []byte("#EXTM3U"))
 			asset.data = body
-			asset.total = int64(len(body))
-			if response.StatusCode == http.StatusPartialContent {
-				start, end, total, valid := nativeContentRange(response.Header.Get("Content-Range"))
-				if !valid || start != 0 || end+1 != int64(len(body)) {
-					return false
-				}
-				asset.total = total
-			}
-			if asset.total > int64(len(body)) && asset.modified == "" && (asset.etag == "" || strings.HasPrefix(asset.etag, "W/")) {
-				return false
-			}
+			asset.total = total
 			if playlist {
 				asset.contentType = "application/vnd.apple.mpegurl"
 			} else if len(session.pesKey) == 16 {
@@ -121,6 +140,9 @@ func (stream *nativeStreamServer) nativePrefetch(ctx context.Context, token, ent
 			session.mu.Unlock()
 		}
 		if !playlist {
+			if len(session.cencKey) > 0 && len(asset.data) > 0 {
+				_, _ = stream.cencLayout(ctx, session, asset)
+			}
 			return true
 		}
 		lines, _, master := nativeHLSSelect(strings.Split(string(asset.data), "\n"), quality)
@@ -162,6 +184,32 @@ func (stream *nativeStreamServer) nativePrefetch(ctx context.Context, token, ent
 	}
 	warm(entry, 0)
 	return nativePreloadLimit - remaining
+}
+
+func readPreloadBody(response *http.Response, limit int64, needValidator bool) ([]byte, int64) {
+	defer response.Body.Close()
+	length := response.ContentLength
+	var total int64
+	switch response.StatusCode {
+	case http.StatusOK:
+	case http.StatusPartialContent:
+		start, end, size, valid := nativeContentRange(response.Header.Get("Content-Range"))
+		if !valid || start != 0 || (length > 0 && length != end+1) {
+			return nil, 0
+		}
+		length, total = end+1, size
+		etag := response.Header.Get("ETag")
+		if needValidator && total > length && response.Header.Get("Last-Modified") == "" && (etag == "" || strings.HasPrefix(etag, "W/")) {
+			return nil, 0
+		}
+	default:
+		return nil, 0
+	}
+	data, err := readMediaBody(response.Body, length, limit)
+	if err != nil || len(data) == 0 {
+		return nil, 0
+	}
+	return data, max(total, int64(len(data)))
 }
 
 var nativeContentRangePattern = regexp.MustCompile(`^bytes ([0-9]+)-([0-9]+)/([0-9]+)$`)
@@ -218,7 +266,7 @@ func (stream *nativeStreamServer) nativeServePrefix(ctx context.Context, writer 
 		upstream.Header.Set("Referer", session.referer)
 		upstream.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", len(asset.data), end))
 		upstream.Header.Set("If-Range", validator)
-		response, err = stream.nativeRequest(upstream)
+		response, err = stream.videoRequest(session, asset, upstream)
 		if err != nil {
 			return false
 		}
@@ -252,7 +300,9 @@ func (stream *nativeStreamServer) nativeServePrefix(ctx context.Context, writer 
 	}
 	_, err := writer.Write(asset.data[start:min(end+1, int64(len(asset.data)))])
 	if err == nil && response != nil {
-		_, _ = io.CopyN(writer, response.Body, end-int64(len(asset.data))+1)
+		buf := getStreamCopyBuffer()
+		defer putStreamCopyBuffer(buf)
+		_, _ = io.CopyBuffer(streamWriterOnly{writer}, io.LimitReader(response.Body, end-int64(len(asset.data))+1), buf[:])
 	}
 	return true
 }

@@ -8,10 +8,64 @@ import 'app_language.dart';
 import 'core_bridge.dart';
 
 class AppDevice {
-  const AppDevice({this.television = false, this.version = ''});
+  const AppDevice({
+    this.television = false,
+    this.version = '',
+    this.usesCompatibleRendering = false,
+  });
   final bool television;
   final String version;
+  final bool usesCompatibleRendering;
   static const channel = MethodChannel('duanju/device');
+  static Future<Object?> Function(MethodCall)? _platformHandler;
+  static void Function(Object?)? onDiagnosticEvent;
+
+  static void installHandler([Future<Object?> Function(MethodCall)? handler]) {
+    if (handler != null) _platformHandler = handler;
+    channel.setMethodCallHandler((call) async {
+      if (call.method == 'diagnosticEvent') {
+        onDiagnosticEvent?.call(call.arguments);
+        return null;
+      }
+      return _platformHandler?.call(call);
+    });
+  }
+
+  static final windowsDisableAnimations = ValueNotifier(false);
+  static int _animationRevision = 0;
+
+  static Future<void> syncLanguage() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await channel.invokeMethod<void>('setAppLanguage', {
+        'language': appLocale.languageCode,
+      });
+    } on PlatformException {
+      return;
+    } on MissingPluginException {
+      return;
+    }
+  }
+
+  static void updateWindowsAnimations(bool disabled) {
+    _animationRevision++;
+    windowsDisableAnimations.value = disabled;
+  }
+
+  static Future<void> refreshWindowsAnimations() async {
+    final revision = ++_animationRevision;
+    try {
+      final disabled = await channel.invokeMethod<bool>('getDisableAnimations');
+      if (disabled != null && revision == _animationRevision) {
+        windowsDisableAnimations.value = disabled;
+      }
+    } on PlatformException {
+      return;
+    } on MissingPluginException {
+      return;
+    }
+  }
+
   static var _televisionMode = false;
   static var _phoneMode = false;
   static var _orientation = PlayerOrientation.auto;
@@ -35,11 +89,15 @@ class AppDevice {
       final television = data?['television'];
       if (television is! bool) return fallback;
       final version = data?['version'];
+      final compatible = data?['compatibleRendering'];
       return AppDevice(
         television: television,
         version: version is String && version.isNotEmpty
             ? version
             : fallback.version,
+        usesCompatibleRendering: compatible is bool
+            ? compatible
+            : fallback.usesCompatibleRendering,
       );
     } on PlatformException {
       return fallback;
@@ -47,6 +105,34 @@ class AppDevice {
       return fallback;
     } on TimeoutException {
       return fallback;
+    }
+  }
+
+  static const scaleAuto = 0;
+  static const scaleSystem = -1;
+
+  static Future<int?> interfaceScale() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return null;
+    try {
+      return await channel.invokeMethod<int>('interfaceScale');
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static Future<bool> setInterfaceScale(int value) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    try {
+      return await channel.invokeMethod<bool>('setInterfaceScale', {
+            'value': value,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 

@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path/path.dart' as path;
 
 import '../../android_exo_player.dart';
 import '../../core_bridge.dart';
@@ -12,7 +14,27 @@ import '../../models.dart';
 import '../../playback_preferences.dart';
 import '../../playback_session.dart';
 
+bool _mediaKitInitialized = false;
+
+String? _bundledLinuxLibmpv() {
+  final libDir = path.join(path.dirname(Platform.resolvedExecutable), 'lib');
+  for (final name in const ['libmpv.so', 'libmpv.so.2', 'libmpv.so.1']) {
+    final candidate = path.join(libDir, name);
+    if (File(candidate).existsSync()) return candidate;
+  }
+  return null;
+}
+
+void ensureMediaKitInitialized() {
+  if (_mediaKitInitialized) return;
+  _mediaKitInitialized = true;
+  MediaKit.ensureInitialized(
+    libmpv: Platform.isLinux ? _bundledLinuxLibmpv() : null,
+  );
+}
+
 Player _mpvPlayer() {
+  ensureMediaKitInitialized();
   final configuration = PlayerConfiguration(
     bufferSize: 32 * 1024 * 1024,
     logLevel: Platform.isIOS && !kReleaseMode
@@ -45,6 +67,14 @@ Player _exoPlayer({
 }
 
 class PlaybackHandle {
+  static bool _usesExoPlayer(PlaybackPreferences preferences) =>
+      Platform.isAndroid &&
+      preferences.androidEngine == AndroidPlayerEngine.exoplayer;
+
+  static void warmUp(PlaybackPreferences preferences) {
+    if (_usesExoPlayer(preferences)) unawaited(AndroidExoPlayer.warmUp());
+  }
+
   PlaybackHandle({
     required AppRepository repository,
     required LocalStore store,
@@ -96,6 +126,7 @@ class PlaybackHandle {
       detail: detail,
       player: main,
       standby: standby,
+      hasVideoTexture: (player) => _videos[player]?.id.value != null,
       nativeFallback: useExoPlayer ? () => _mpv(decoder) : null,
       nativeUpgrade: nativeUpgrade,
       index: index,

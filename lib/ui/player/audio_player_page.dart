@@ -10,17 +10,20 @@ import '../../desktop_player_bindings.dart';
 import '../../local_store.dart';
 import '../../models.dart';
 import '../../playback_preferences.dart';
+import '../../playback_seek_preview.dart';
 import '../../playback_session.dart';
 import '../app_scope.dart';
 import '../downloads/download_actions.dart';
 import '../downloads/download_picker_page.dart';
 import '../shell/app_shell.dart';
 import '../theme/app_theme.dart';
+import '../theme/motion.dart';
 import '../widgets/choice_panel.dart';
 import '../widgets/contained_slider.dart';
 import '../widgets/cover_backdrop.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/follow_button.dart';
+import '../widgets/motion/motion_widgets.dart';
 import 'cast_page.dart';
 import 'episode_grid.dart';
 import 'mini_player.dart';
@@ -30,6 +33,7 @@ import 'player_home_button.dart';
 import 'player_surface.dart';
 import 'portrait_player_page.dart';
 import 'player_input.dart';
+import 'skip_settings.dart';
 
 const _seekStep = Duration(seconds: 10);
 
@@ -57,7 +61,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
   );
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   Player? _bound;
-  double? _seekValue;
+  late final _seek = PlaybackSeekPreview(() => _session);
   bool _showPlaylist = true;
 
   PlaybackSession get _session => widget.handle.session;
@@ -73,13 +77,41 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _session.addListener(_changed);
+    _session.skipNotice.addListener(_onSkipNotice);
     _bind();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+  }
+
+  @override
+  void didUpdateWidget(AudioPlayerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.handle.session, _session)) {
+      oldWidget.handle.session.removeListener(_changed);
+      oldWidget.handle.session.skipNotice.removeListener(_onSkipNotice);
+      _session.addListener(_changed);
+      _session.skipNotice.addListener(_onSkipNotice);
+      _bind();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+    }
+  }
+
+  void _onSkipNotice() {
+    if (!mounted) return;
+    final message = _session.takePendingSkipNotice();
+    if (message == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+    );
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _seek.dispose();
     _session.removeListener(_changed);
+    _session.skipNotice.removeListener(_onSkipNotice);
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
@@ -91,6 +123,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
       _session.setForeground(playerVisible(state));
 
   void _bind() {
+    _seek.syncSource();
     final player = _session.player;
     if (identical(player, _bound)) return;
     _bound = player;
@@ -256,7 +289,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
     anchor: anchor,
     title: tr('倍速'),
     choices: [
-      for (final speed in playbackSpeeds)
+      for (final speed in playbackSpeedOptions(_session.speed))
         (
           label: '${speed}x',
           selected: speed == _session.speed,
@@ -503,10 +536,39 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Expanded(child: stage),
-                if (_showPlaylist) ...[
-                  const SizedBox(width: 16),
-                  SizedBox(width: panelWidth, child: _playlistCard()),
-                ],
+                TweenAnimationBuilder<double>(
+                  tween: Tween<double>(end: _showPlaylist ? 1 : 0),
+                  duration: Motion.of(context, Motion.medium),
+                  curve: Motion.standard,
+                  builder: (context, factor, _) => ClipRect(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      widthFactor: factor,
+                      child: SizedBox(
+                        width: panelWidth + 16,
+                        child: Row(
+                          children: [
+                            const SizedBox(width: 16),
+                            IgnorePointer(
+                              ignoring: !_showPlaylist,
+                              child: ExcludeFocus(
+                                excluding: !_showPlaylist,
+                                child: SizedBox(
+                                  width: panelWidth,
+                                  child: AnimatedOpacity(
+                                    duration: Motion.of(context, Motion.short),
+                                    opacity: _showPlaylist ? 1 : 0,
+                                    child: _playlistCard(),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
@@ -522,14 +584,16 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
     final currentSeason = seasons
         .where((season) => season.drama.id == session.detail.drama.id)
         .firstOrNull;
-    return ClipRRect(
+    return ClipRSuperellipse(
       borderRadius: BorderRadius.circular(20),
       child: ColoredBox(
         color: Colors.black.withValues(alpha: .36),
         child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: Colors.white.withValues(alpha: .1)),
+          decoration: ShapeDecoration(
+            shape: smoothShape(
+              20,
+              side: BorderSide(color: Colors.white.withValues(alpha: .1)),
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -578,19 +642,30 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.only(bottom: 12),
-                  child: EpisodeGrid(
-                    episodes: episodes,
-                    current: session.index,
-                    selecting: false,
-                    selected: const {},
-                    touch: _touch,
-                    inset: 12,
-                    onSelectionChanged: () {},
-                    onPick: (index) {
-                      if (index != session.index) {
-                        unawaited(session.play(index));
-                      }
-                    },
+                  child: StaggerScope(
+                    trigger: session.detail.drama.id,
+                    animateInitial: false,
+                    followEntrance: false,
+                    maxWave: 0,
+                    offsetY: 8,
+                    child: StaggerWave(
+                      wave: 0,
+                      child: EpisodeGrid(
+                        key: ValueKey(session.detail.drama.id),
+                        episodes: episodes,
+                        current: session.index,
+                        selecting: false,
+                        selected: const {},
+                        touch: _touch,
+                        inset: 12,
+                        onSelectionChanged: () {},
+                        onPick: (index) {
+                          if (index != session.index) {
+                            unawaited(session.play(index));
+                          }
+                        },
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -625,14 +700,19 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
                   spacing: 8,
                   children: [
                     Flexible(
-                      child: Text(
-                        drama.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
+                      child: FadeSwitcher(
+                        alignment: Alignment.centerLeft,
+                        duration: Motion.short,
+                        child: Text(
+                          drama.title,
+                          key: ValueKey(drama.id),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ),
@@ -698,7 +778,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       child: Material(
         color: const Color(0xE6322424),
-        borderRadius: BorderRadius.circular(10),
+        shape: smoothShape(10),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
           child: Row(
@@ -732,6 +812,12 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
       return PlaybackFailure(session: _session, error: error);
     }
     final drama = _session.detail.drama;
+    final image = FadeSwitcher(
+      child: SizedBox.expand(
+        key: ValueKey(drama.id),
+        child: DramaCover(drama: drama, radius: fade ? 0 : 18, details: false),
+      ),
+    );
     if (fade) {
       return ShaderMask(
         blendMode: BlendMode.dstIn,
@@ -746,15 +832,15 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
           ],
           stops: [0, .22, .72, 1],
         ).createShader(bounds),
-        child: DramaCover(drama: drama, radius: 0, details: false),
+        child: image,
       );
     }
     final cover = AspectRatio(
       aspectRatio: 3 / 4,
       child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(18),
-          boxShadow: const [
+        decoration: ShapeDecoration(
+          shape: smoothShape(18),
+          shadows: const [
             BoxShadow(
               color: Color(0x73000000),
               blurRadius: 32,
@@ -762,7 +848,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
             ),
           ],
         ),
-        child: DramaCover(drama: drama, radius: 18, details: false),
+        child: image,
       ),
     );
     return Center(
@@ -790,6 +876,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
       const SizedBox(height: 18),
       PlaybackProgressBuilder(
         player: _session.player,
+        preview: _seek,
         builder: (context) => _progress(),
       ),
       const SizedBox(height: 14),
@@ -805,31 +892,36 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
     return Row(
       children: [
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 6,
-            children: [
-              Text(
-                _session.episode.label,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 22,
-                  fontWeight: FontWeight.w700,
-                  height: 1.3,
+          child: FadeSwitcher(
+            alignment: Alignment.centerLeft,
+            duration: Motion.short,
+            child: Column(
+              key: ValueKey(drama.id),
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 6,
+              children: [
+                Text(
+                  _session.episode.label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                    height: 1.3,
+                  ),
                 ),
-              ),
-              Text(
-                drama.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: .7),
-                  fontSize: 15,
+                Text(
+                  drama.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: .7),
+                    fontSize: 15,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
         FollowIcon(
@@ -859,9 +951,11 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
     final max = duration.inMilliseconds > 0
         ? duration.inMilliseconds.toDouble()
         : 1.0;
-    final position = (_seekValue ?? state.position.inMilliseconds.toDouble())
+    final position = (_seek.value ?? state.position.inMilliseconds.toDouble())
         .clamp(0.0, max);
-    final dragging = _seekValue != null;
+    final dragging = _seek.dragging;
+    final skip = skipTrackFractions(session.skipRange, duration);
+    final colors = Theme.of(context).colorScheme;
     final faint = Colors.white.withValues(alpha: .6);
     final caption = TextStyle(
       color: faint,
@@ -886,7 +980,11 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
                 enabledThumbRadius: dragging ? 8 : 5,
               ),
               overlayShape: SliderComponentShape.noOverlay,
-              trackShape: const RoundedRectSliderTrackShape(),
+              trackShape: SkipProgressTrackShape(
+                introFraction: skip.intro,
+                outroFraction: skip.outro,
+                markerColor: colors.primaryFixedDim.withValues(alpha: .72),
+              ),
             ),
             child: ContainedSlider(
               slider: Slider(
@@ -897,18 +995,9 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
                     .clamp(0.0, max),
                 semanticFormatterCallback: (value) =>
                     formatClock(Duration(milliseconds: value.round())),
-                onChangeStart: seekable
-                    ? (value) => setState(() => _seekValue = value)
-                    : null,
-                onChanged: seekable
-                    ? (value) => setState(() => _seekValue = value)
-                    : null,
-                onChangeEnd: (value) async {
-                  if (seekable) {
-                    await session.seekTo(Duration(milliseconds: value.round()));
-                  }
-                  if (mounted) setState(() => _seekValue = null);
-                },
+                onChangeStart: seekable ? _seek.begin : null,
+                onChanged: seekable ? _seek.update : null,
+                onChangeEnd: _seek.finish,
               ),
             ),
           ),
@@ -920,12 +1009,18 @@ class _AudioPlayerPageState extends State<AudioPlayerPage>
               style: caption,
             ),
             Expanded(
-              child: Text(
-                _status,
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: caption,
+              child: AnimatedSwitcher(
+                duration: Motion.of(context, Motion.short),
+                switchInCurve: Motion.enter,
+                switchOutCurve: Motion.exit,
+                child: Text(
+                  _status,
+                  key: ValueKey(_status),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: caption,
+                ),
               ),
             ),
             Text(formatClock(duration), style: caption),

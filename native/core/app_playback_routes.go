@@ -10,17 +10,21 @@ import (
 )
 
 type nativePlaybackChoice struct {
-	source        string
-	danmakuID     string
-	danmakuFile   string
-	danmakuSource string
-	danmakuSeries string
-	danmakuVideo  string
-	media         []ProviderMedia
-	index         int
-	qualities     []int
-	streamSession string
-	created       time.Time
+	episode         string
+	source          string
+	danmakuID       string
+	danmakuFile     string
+	danmakuCached   *nativeOfflineDanmaku
+	danmakuModTime  int64
+	danmakuFileSize int64
+	danmakuSource   string
+	danmakuSeries   string
+	danmakuVideo    string
+	media           []ProviderMedia
+	index           int
+	qualities       []int
+	streamSession   string
+	created         time.Time
 }
 
 func nativePlaybackChoices(media ProviderMedia, quality int) nativePlaybackChoice {
@@ -42,6 +46,9 @@ func nativePlaybackChoices(media ProviderMedia, quality int) nativePlaybackChoic
 		identity := option.URL + "\x00" + option.Referer + "\x00" + hex.EncodeToString(option.CENCKey) + "\x00" + hex.EncodeToString(option.HLSKey) + "\x00" + hex.EncodeToString(option.PESKey) + "\x00" + option.Playlist
 		if option.DRM != nil {
 			identity += "\x00" + option.DRM.Scheme + "\x00" + option.DRM.LicenseURL + "\x00" + hex.EncodeToString(option.DRM.DefaultKey())
+		}
+		if option.MediaTransform != (MediaTransform{}) {
+			identity += "\x00" + option.MediaTransform.Playlist + "\x00" + option.MediaTransform.Segment
 		}
 		for _, subtitle := range option.Subtitles {
 			identity += "\x00sub=" + subtitle.URL + ":" + subtitle.Language
@@ -86,6 +93,7 @@ func (engine *nativeEngine) streamServer() (*nativeStreamServer, error) {
 		if err != nil {
 			return nil, err
 		}
+		stream.videoCache = engine.videoCache
 		engine.stream = stream
 	}
 	return engine.stream, nil
@@ -132,8 +140,8 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 	if err := stream.ensureLoopback(ctx); err != nil {
 		return nativePlan{}, err
 	}
-	plan.URL, choice.streamSession = stream.nativeOpen(choice.source, media)
-	// nativeOpen 会为外挂字幕写回 ProxyURL，必须在它之后生成字幕清单。
+	plan.URL, choice.streamSession = stream.openEpisode(choice.source, choice.episode, media)
+	// openEpisode 会为外挂字幕写回 ProxyURL，必须在它之后生成字幕清单。
 	plan.Subtitles = nativeSubtitlesOf(media.Subtitles)
 	if len(media.CENCKey) > 0 || media.DRM.HasClearKey() {
 		plan.DecryptedURL = plan.URL + "?decrypt=1"
@@ -147,6 +155,9 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 	if err := ctx.Err(); err != nil {
 		engine.nativeReleasePlayback(plan.Session)
 		return nativePlan{}, err
+	}
+	if len(media.CENCKey) > 0 && ctx.Value(nativePreloadKey{}) == nil {
+		go stream.warmCENC(choice.streamSession)
 	}
 	return plan, nil
 }
@@ -222,7 +233,7 @@ func (engine *nativeEngine) attachLocalPlayback(ctx context.Context, plan native
 	if !ok {
 		return plan
 	}
-	cached, hasOffline := readOfflineDanmaku(file)
+	cached, modTime, fileSize, hasOffline := readOfflineDanmakuWithMeta(file)
 	var danmakuSource, danmakuSeries, danmakuVideo string
 	if engine.downloader != nil {
 		if p, found := engine.downloader.provider(record.Drama.Source); found {
@@ -247,8 +258,11 @@ func (engine *nativeEngine) attachLocalPlayback(ctx context.Context, plan native
 		return plan
 	}
 	localFile := ""
+	var danmakuCached *nativeOfflineDanmaku
 	if hasOffline {
 		localFile = file
+		copyCached := cached
+		danmakuCached = &copyCached
 	}
 	if plan.Session != "" {
 		engine.mu.Lock()
@@ -256,6 +270,9 @@ func (engine *nativeEngine) attachLocalPlayback(ctx context.Context, plan native
 			choice.source = record.Drama.Source
 			choice.danmakuID = danmakuID
 			choice.danmakuFile = localFile
+			choice.danmakuCached = danmakuCached
+			choice.danmakuModTime = modTime
+			choice.danmakuFileSize = fileSize
 			choice.danmakuSource = danmakuSource
 			choice.danmakuSeries = danmakuSeries
 			choice.danmakuVideo = danmakuVideo
@@ -269,13 +286,16 @@ func (engine *nativeEngine) attachLocalPlayback(ctx context.Context, plan native
 		}
 		plan.Session = hex.EncodeToString(tokenBytes)
 		engine.registerPlayback(plan.Session, nativePlaybackChoice{
-			source:        record.Drama.Source,
-			danmakuID:     danmakuID,
-			danmakuFile:   localFile,
-			danmakuSource: danmakuSource,
-			danmakuSeries: danmakuSeries,
-			danmakuVideo:  danmakuVideo,
-			created:       time.Now(),
+			source:          record.Drama.Source,
+			danmakuID:       danmakuID,
+			danmakuFile:     localFile,
+			danmakuCached:   danmakuCached,
+			danmakuModTime:  modTime,
+			danmakuFileSize: fileSize,
+			danmakuSource:   danmakuSource,
+			danmakuSeries:   danmakuSeries,
+			danmakuVideo:    danmakuVideo,
+			created:         time.Now(),
 		}, nil)
 	}
 	plan.DanmakuID = danmakuID

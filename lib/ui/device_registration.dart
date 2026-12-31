@@ -111,7 +111,7 @@ class _RegistrationDialogState extends State<_RegistrationDialog> {
   }
 
   Future<void> _openProxy() async {
-    await openProxySettings(context, widget.store);
+    await openNetworkSettings(context, widget.store);
     if (mounted) await _register();
   }
 
@@ -144,14 +144,12 @@ class _RegistrationDialogState extends State<_RegistrationDialog> {
             ? null
             : [
                 FocusRing(
-                  radius: 20,
                   child: TextButton(
                     onPressed: _openProxy,
                     child: Text(tr('网络设置')),
                   ),
                 ),
                 FocusRing(
-                  radius: 20,
                   child: FilledButton(
                     autofocus: true,
                     onPressed: _register,

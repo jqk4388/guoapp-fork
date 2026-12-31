@@ -11,6 +11,7 @@ import '../../desktop_player_bindings.dart';
 import '../../local_store.dart';
 import '../../models.dart';
 import '../../playback_preferences.dart';
+import '../../playback_seek_preview.dart';
 import '../../playback_session.dart';
 import '../../subtitle_controller.dart';
 import '../../subtitle_overlay.dart';
@@ -23,6 +24,7 @@ import '../widgets/contained_slider.dart';
 import '../widgets/motion/motion_widgets.dart';
 import 'cast_page.dart';
 import 'danmaku_overlay.dart';
+import 'danmaku_settings.dart';
 import '../widgets/follow_button.dart';
 import 'episode_grid.dart';
 import 'mini_player.dart';
@@ -34,11 +36,12 @@ import 'player_status.dart';
 import 'fade_presence.dart';
 import 'player_surface.dart';
 import 'player_video.dart';
+import 'skip_settings.dart';
 import 'swipe_controls.dart';
 import 'window_fullscreen.dart';
 import 'player_input.dart';
 
-enum _Panel { episodes, settings, speed, quality, fit, subtitle }
+enum _Panel { episodes, settings, danmaku, skip, speed, quality, fit, subtitle }
 
 class LandscapePlayerPage extends StatefulWidget {
   const LandscapePlayerPage({
@@ -74,20 +77,18 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
   Timer? _hideTimer;
   Timer? _tapTimer;
   Timer? _streakTimer;
-  Timer? _seekTimer;
   Timer? _hintTimer;
   String _hint = '';
   bool? _full;
   bool _visible = true;
   bool _selecting = false;
   bool _holding = false;
-  bool _dragging = false;
-  double? _seekValue;
-  double? _seekTarget;
+  late final _seek = PlaybackSeekPreview(() => _session);
   int _streak = 0;
   int _streakTaps = 0;
   _Panel? _panel;
   int _sidePanelMount = 0;
+  int _sheets = 0;
   bool _sidePanelShown = false;
 
   PlaybackSession get _session => widget.handle.session;
@@ -100,9 +101,30 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
       unawaited(AppDevice.setPlayerOrientation(PlayerOrientation.auto));
     }
     _session.addListener(_bind);
+    _session.skipNotice.addListener(_onSkipNotice);
     _tabs.addListener(_tabChanged);
     _bind();
     _scheduleHide();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+  }
+
+  @override
+  void didUpdateWidget(LandscapePlayerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.handle.session, _session)) {
+      oldWidget.handle.session.removeListener(_bind);
+      oldWidget.handle.session.skipNotice.removeListener(_onSkipNotice);
+      _session.addListener(_bind);
+      _session.skipNotice.addListener(_onSkipNotice);
+      _bind();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onSkipNotice());
+    }
+  }
+
+  void _onSkipNotice() {
+    if (!mounted) return;
+    final message = _session.takePendingSkipNotice();
+    if (message != null) _say(message);
   }
 
   void _tabChanged() => setState(() {
@@ -130,13 +152,14 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _session.removeListener(_bind);
+    _session.skipNotice.removeListener(_onSkipNotice);
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
     _hideTimer?.cancel();
     _tapTimer?.cancel();
     _streakTimer?.cancel();
-    _seekTimer?.cancel();
+    _seek.dispose();
     _hintTimer?.cancel();
     _tabs.dispose();
     if (_holding) _session.endBoost();
@@ -159,6 +182,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
       _session.setForeground(playerVisible(state));
 
   void _bind() {
+    _seek.syncSource();
     final player = _session.player;
     if (identical(player, _bound)) {
       _refresh();
@@ -170,14 +194,6 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     }
     _subscriptions.clear();
     final stream = player.stream;
-    _subscriptions.add(
-      stream.position.listen((position) {
-        final target = _seekTarget;
-        if (target != null && (position.inMilliseconds - target).abs() < 1000) {
-          _endSeek();
-        }
-      }),
-    );
     _subscriptions.add(
       stream.playing.listen((playing) {
         if (playing) _scheduleHide();
@@ -194,14 +210,12 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     if (mounted) setState(() {});
   }
 
-  void _endSeek() {
-    _seekTimer?.cancel();
-    _seekTarget = null;
-    _seekValue = null;
-  }
-
   bool get _pinned =>
-      _session.paused || !_session.ready || _dragging || _panel != null;
+      _session.paused ||
+      !_session.ready ||
+      _seek.dragging ||
+      _panel != null ||
+      _sheets > 0;
 
   void _scheduleHide() {
     _hideTimer?.cancel();
@@ -390,16 +404,29 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     }
   }
 
-  Future<void> _openSettings() {
+  Future<void> _sheet(WidgetBuilder builder) async {
     _hideTimer?.cancel();
-    return showPlayerSheet(
-      context,
-      (_) => PlaybackSettings(session: _session, onFailure: _saveFailed),
-      dark: false,
-    ).whenComplete(() {
-      if (mounted) _scheduleHide();
-    });
+    setState(() => _sheets++);
+    try {
+      await showPlayerSheet(context, builder, dark: false);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _sheets--;
+          _visible = true;
+        });
+        _scheduleHide();
+      }
+    }
   }
+
+  Future<void> _openSettings() => _sheet(
+    (_) => PlaybackSettings(session: _session, onFailure: _saveFailed),
+  );
+
+  Future<void> _openDanmakuSettings() => _sheet(
+    (_) => DanmakuSettingsSheet(session: _session, onFailure: _saveFailed),
+  );
 
   bool get _canDownload =>
       AppScope.of(context).repository.supportsDownloads &&
@@ -452,7 +479,9 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                         ),
                       ),
                       AspectRatio(aspectRatio: 16 / 9, child: video),
-                      Expanded(child: _details(context)),
+                      Expanded(
+                        child: RepaintBoundary(child: _details(context)),
+                      ),
                     ],
                   ),
                 ),
@@ -649,9 +678,9 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                         horizontal: 16,
                         vertical: 10,
                       ),
-                      decoration: BoxDecoration(
+                      decoration: ShapeDecoration(
                         color: Colors.black.withValues(alpha: .72),
-                        borderRadius: BorderRadius.circular(12),
+                        shape: smoothShape(AppRadius.control),
                       ),
                       child: Text(
                         _hint,
@@ -683,7 +712,10 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
   }
 
   bool _sidePanel(_Panel panel) =>
-      panel == _Panel.episodes || panel == _Panel.settings;
+      panel == _Panel.episodes ||
+      panel == _Panel.settings ||
+      panel == _Panel.danmaku ||
+      panel == _Panel.skip;
 
   Widget _miniControls(BuildContext context, bool visible) {
     final session = _session;
@@ -761,7 +793,15 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                     const SizedBox(width: 4),
                     _clock(13, active: visible),
                     const Spacer(),
-                    if (session.danmakuSupported) _danmakuButton(context),
+                    if (session.danmakuSupported) ...[
+                      _danmakuButton(context),
+                      _icon(
+                        Icons.tune_rounded,
+                        tr('弹幕设置'),
+                        () => unawaited(_openDanmakuSettings()),
+                        size: 40,
+                      ),
+                    ],
                     _icon(
                       Icons.fullscreen_rounded,
                       tr('全屏'),
@@ -877,7 +917,15 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                 showClock: preferences.showClock,
               ),
               const SizedBox(width: 4),
-              if (session.danmakuSupported) _danmakuButton(context),
+              if (session.danmakuSupported) ...[
+                _danmakuButton(context),
+                _icon(
+                  Icons.tune_rounded,
+                  tr('弹幕设置'),
+                  () => _openPanel(_Panel.danmaku),
+                  size: 40,
+                ),
+              ],
               if (widget.onMiniWindow case final onMiniWindow?)
                 _icon(
                   Icons.picture_in_picture_alt_rounded,
@@ -977,6 +1025,14 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                 ),
               ),
               _icon(
+                Icons.double_arrow_rounded,
+                tr('跳过片头片尾 · {0}', [skipRangeSummary(session.skipRange)]),
+                () => _openPanel(_Panel.skip),
+                color: session.skipRange.enabled
+                    ? Theme.of(context).colorScheme.primary
+                    : null,
+              ),
+              _icon(
                 Icons.fullscreen_exit_rounded,
                 tr('退出全屏'),
                 () => _rotate(true),
@@ -996,6 +1052,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
       _session.ready ? _session.togglePlayback : null,
       size: size,
       iconSize: iconSize,
+      animated: true,
     );
   }
 
@@ -1003,12 +1060,11 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
       PlaybackProgressBuilder(
         player: _session.player,
         active: active,
+        preview: _seek,
         listenBuffer: false,
         builder: (context) {
           final state = _session.player.state;
-          final position = _seekValue != null
-              ? Duration(milliseconds: _seekValue!.round())
-              : state.position;
+          final position = _seek.position ?? state.position;
           return Text(
             '${formatClock(position)} / ${formatClock(state.duration)}',
             maxLines: 1,
@@ -1029,6 +1085,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
       () => _change(_session.toggleDanmaku),
       color: enabled ? Theme.of(context).colorScheme.primary : null,
       size: 40,
+      animated: true,
     );
   }
 
@@ -1039,9 +1096,12 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     double size = 44,
     double iconSize = 24,
     Color? color,
+    bool animated = false,
   }) => IconButton(
     onPressed: onPressed,
-    icon: ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon))),
+    icon: animated
+        ? ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon)))
+        : Icon(icon),
     iconSize: iconSize,
     tooltip: label,
     color: color ?? Colors.white,
@@ -1084,6 +1144,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     child: PlaybackProgressBuilder(
       player: _session.player,
       active: active,
+      preview: _seek,
       builder: (context) => _progressBar(context, thumb: thumb),
     ),
   );
@@ -1096,9 +1157,10 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     final max = duration.inMilliseconds > 0
         ? duration.inMilliseconds.toDouble()
         : 1.0;
-    final position = (_seekValue ?? state.position.inMilliseconds.toDouble())
+    final position = (_seek.value ?? state.position.inMilliseconds.toDouble())
         .clamp(0.0, max);
     final colors = Theme.of(context).colorScheme;
+    final skip = skipTrackFractions(session.skipRange, duration);
     return SliderTheme(
       data: SliderTheme.of(context).copyWith(
         trackHeight: 3,
@@ -1109,7 +1171,11 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
         secondaryActiveTrackColor: Colors.white.withValues(alpha: .4),
         thumbShape: RoundSliderThumbShape(enabledThumbRadius: thumb),
         overlayShape: SliderComponentShape.noOverlay,
-        trackShape: const RoundedRectSliderTrackShape(),
+        trackShape: SkipProgressTrackShape(
+          introFraction: skip.intro,
+          outroFraction: skip.outro,
+          markerColor: colors.primaryFixedDim.withValues(alpha: .72),
+        ),
       ),
       child: ContainedSlider(
         slider: Slider(
@@ -1123,31 +1189,13 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
               formatClock(Duration(milliseconds: value.round())),
           onChangeStart: seekable
               ? (value) {
-                  _seekTimer?.cancel();
-                  _seekTarget = null;
                   _hideTimer?.cancel();
-                  setState(() {
-                    _dragging = true;
-                    _seekValue = value;
-                  });
+                  _seek.begin(value);
                 }
               : null,
-          onChanged: seekable
-              ? (value) => setState(() => _seekValue = value)
-              : null,
+          onChanged: seekable ? _seek.update : null,
           onChangeEnd: (value) {
-            _dragging = false;
-            if (seekable) {
-              _seekTarget = value;
-              _seekTimer?.cancel();
-              _seekTimer = Timer(const Duration(seconds: 2), () {
-                if (mounted) setState(_endSeek);
-              });
-              unawaited(session.seekTo(Duration(milliseconds: value.round())));
-              setState(() {});
-            } else {
-              setState(_endSeek);
-            }
+            _seek.finish(value);
             _scheduleHide();
           },
         ),
@@ -1238,7 +1286,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
 
   Widget _saveWarning(String warning) => Material(
     color: const Color(0xE6322424),
-    borderRadius: BorderRadius.circular(10),
+    shape: smoothShape(10),
     child: Padding(
       padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
       child: Row(
@@ -1269,7 +1317,12 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
           children: [
             SheetHeader(
               children: [
-                Text(episodes ? tr('选集') : tr('播放设置'), style: sheetTitle),
+                Text(switch (panel) {
+                  _Panel.episodes => tr('选集'),
+                  _Panel.danmaku => tr('弹幕设置'),
+                  _Panel.skip => tr('跳过片头片尾'),
+                  _ => tr('播放设置'),
+                }, style: sheetTitle),
                 Expanded(
                   child: Text(
                     episodes
@@ -1306,6 +1359,17 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
                         }
                       },
                     )
+                  : panel == _Panel.danmaku
+                  ? DanmakuSettingsList(
+                      session: session,
+                      onFailure: _saveFailed,
+                    )
+                  : panel == _Panel.skip
+                  ? SkipSettingsList(
+                      session: session,
+                      onFailure: _saveFailed,
+                      onFeedback: _say,
+                    )
                   : PlaybackSettingsList(
                       session: session,
                       onFailure: _saveFailed,
@@ -1325,12 +1389,12 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
     final session = _session;
     return Material(
       color: const Color(0xE0141414),
-      borderRadius: BorderRadius.circular(12),
+      shape: smoothShape(AppRadius.control),
       child: Padding(
         padding: const EdgeInsets.all(6),
         child: switch (panel) {
           _Panel.speed => _options<double>(
-            values: playbackSpeeds.reversed.toList(),
+            values: playbackSpeedOptions(session.speed).reversed.toList(),
             selected: session.speed,
             label: (value) => '${value}x',
             onSelected: (value) => _change(() => session.setSpeed(value)),
@@ -1375,7 +1439,7 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
         children: [
           for (final value in values)
             InkWell(
-              borderRadius: BorderRadius.circular(8),
+              customBorder: smoothShape(8),
               onTap: () {
                 _closePanel();
                 onSelected(value);
@@ -1591,21 +1655,40 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
         child: Row(
           children: [
             Expanded(
-              child: Text(
-                _selecting
-                    ? tr('已选 {0} 集', [_selected.length])
-                    : tr('{0}共 {1} 集', [status, episodes.length]),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+              child: AnimatedSwitcher(
+                duration: Motion.of(context, Motion.short),
+                switchInCurve: Motion.enter,
+                switchOutCurve: Motion.exit,
+                layoutBuilder: (currentChild, previousChildren) => Stack(
+                  alignment: AlignmentDirectional.centerStart,
+                  children: [...previousChildren, ?currentChild],
+                ),
+                child: Text(
+                  _selecting
+                      ? tr('已选 {0} 集', [_selected.length])
+                      : tr('{0}共 {1} 集', [status, episodes.length]),
+                  key: ValueKey(_selecting),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
               ),
             ),
-            if (_canDownload && !_selecting)
-              IconButton(
-                onPressed: () => _select(true),
-                icon: const Icon(Icons.download_rounded),
-                tooltip: tr('下载选集'),
-              ),
+            AnimatedSize(
+              duration: Motion.of(context, Motion.short),
+              curve: Motion.standard,
+              alignment: Alignment.centerRight,
+              child: _canDownload && !_selecting
+                  ? IconButton(
+                      onPressed: () => _select(true),
+                      icon: const Icon(Icons.download_rounded),
+                      tooltip: tr('下载选集'),
+                    )
+                  : const SizedBox.shrink(),
+            ),
           ],
         ),
       ),
@@ -1626,35 +1709,41 @@ class _LandscapePlayerPageState extends State<LandscapePlayerPage>
             },
           ),
         ),
-        if (_selecting)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: Row(
-              spacing: 8,
-              children: [
-                TextButton(
-                  onPressed: () => _select(false),
-                  child: Text(tr('取消')),
-                ),
-                TextButton(
-                  onPressed: () => setState(() {
-                    all
-                        ? _selected.clear()
-                        : _selected.addAll(
-                            List.generate(episodes.length, (i) => i),
-                          );
-                  }),
-                  child: Text(all ? tr('取消全选') : tr('全选')),
-                ),
-                const Spacer(),
-                FilledButton.icon(
-                  onPressed: _selected.isEmpty ? null : _download,
-                  icon: const Icon(Icons.download_rounded, size: 18),
-                  label: Text(tr('下载')),
-                ),
-              ],
-            ),
-          ),
+        AnimatedSize(
+          duration: Motion.of(context, Motion.short),
+          curve: Motion.standard,
+          alignment: Alignment.topCenter,
+          child: _selecting
+              ? Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Row(
+                    spacing: 8,
+                    children: [
+                      TextButton(
+                        onPressed: () => _select(false),
+                        child: Text(tr('取消')),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() {
+                          all
+                              ? _selected.clear()
+                              : _selected.addAll(
+                                  List.generate(episodes.length, (i) => i),
+                                );
+                        }),
+                        child: Text(all ? tr('取消全选') : tr('全选')),
+                      ),
+                      const Spacer(),
+                      FilledButton.icon(
+                        onPressed: _selected.isEmpty ? null : _download,
+                        icon: const Icon(Icons.download_rounded, size: 18),
+                        label: Text(tr('下载')),
+                      ),
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
       ],
     );
   }

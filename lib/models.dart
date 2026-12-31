@@ -1,10 +1,14 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
+
 import 'app_language.dart';
 
 const hongguoSourceId = 'hongguo';
 
-bool validSourceId(String id) => RegExp(r'^[a-z0-9_-]{1,64}$').hasMatch(id);
+final _sourceIdPattern = RegExp(r'^[a-z0-9_-]{1,64}$');
+
+bool validSourceId(String id) => _sourceIdPattern.hasMatch(id);
 
 class SourceSite {
   const SourceSite(
@@ -16,6 +20,7 @@ class SourceSite {
     this.entryLabel = '',
     this.available = true,
     this.pagedSearch = false,
+    this.searchCategories = const [],
     this.searchSuggestions = false,
     this.recommends = false,
     this.danmaku = false,
@@ -35,6 +40,11 @@ class SourceSite {
     entryLabel: json['entryName'] as String? ?? '',
     available: json['available'] == true,
     pagedSearch: json['search'] == true,
+    searchCategories: List.unmodifiable([
+      for (final raw in json['searchCategories'] as List? ?? const [])
+        if (raw is Map)
+          CatalogCategory.fromJson(_jsonMap(raw)),
+    ].where((item) => item.id.isNotEmpty && item.name.isNotEmpty)),
     searchSuggestions: json['suggestions'] == true,
     recommends: json['recommendations'] == true,
     danmaku: json['danmaku'] == true,
@@ -53,6 +63,7 @@ class SourceSite {
   final String entryLabel;
   final bool available;
   final bool pagedSearch;
+  final List<CatalogCategory> searchCategories;
   final bool searchSuggestions;
   final bool recommends;
   final bool danmaku;
@@ -71,6 +82,8 @@ class SourceSite {
   static List<String> _order = const [];
   static List<SourceSite> _all = const [];
   static List<SourceSite> _available = const [];
+  static Map<String, SourceSite> _byId = const {};
+  static Set<String> _availableIds = const {};
 
   static void install(Iterable<SourceSite> sites) {
     _installed = List.unmodifiable(sites.where((site) => site.id.isNotEmpty));
@@ -83,27 +96,30 @@ class SourceSite {
   }
 
   static void _arrange() {
-    int rank(SourceSite site) {
-      final index = _order.indexOf(site.id);
-      return index < 0 ? _order.length + _installed.indexOf(site) : index;
-    }
+    final orderIndex = <String, int>{
+      for (var i = 0; i < _order.length; i++) _order[i]: i,
+    };
+    final installedIndex = <SourceSite, int>{
+      for (var i = 0; i < _installed.length; i++) _installed[i]: i,
+    };
+    int rank(SourceSite site) =>
+        orderIndex[site.id] ?? _order.length + (installedIndex[site] ?? 0);
 
     _all = List.unmodifiable(
       [..._installed]..sort((a, b) => rank(a).compareTo(rank(b))),
     );
     _available = List.unmodifiable(_all.where((site) => site.available));
+    _byId = {for (final site in _all) site.id: site};
+    _availableIds = {for (final site in _available) site.id};
   }
 
   static List<SourceSite> get allValues => _all;
   static List<SourceSite> get values => _available;
-  static bool isAvailable(String id) => _available.any((site) => site.id == id);
-  static bool isKnown(String id) => _all.any((site) => site.id == id);
-  static bool isAdult(String id) =>
-      _all.any((site) => site.id == id && site.adult);
-  static SourceSite byId(String id) => _all.firstWhere(
-    (site) => site.id == id,
-    orElse: () => SourceSite(id, id, '', available: false),
-  );
+  static bool isAvailable(String id) => _availableIds.contains(id);
+  static bool isKnown(String id) => _byId.containsKey(id);
+  static bool isAdult(String id) => _byId[id]?.adult ?? false;
+  static SourceSite byId(String id) =>
+      _byId[id] ?? SourceSite(id, id, '', available: false);
 }
 
 class SourceGroup {
@@ -125,20 +141,49 @@ class SourceGroup {
 }
 
 class CatalogCategory {
-  const CatalogCategory(this.id, this.name, {this.local = false});
+  const CatalogCategory(
+    this.id,
+    this.name, {
+    this.local = false,
+    this.children = const [],
+  });
   static const all = CatalogCategory('', '全部');
   final String id;
   final String name;
   final bool local;
+  final List<CatalogCategory> children;
+
+  CatalogCategory? child(String id) =>
+      children.where((item) => item.id == id).firstOrNull;
+
+  String get label => switch ((id, name)) {
+    ('', '全部') => tr('全部'),
+    ('app:recommend', '推荐') => tr('推荐'),
+    ('local:未分类', '未分类') => tr('未分类'),
+    ('short_play', '短剧') => tr('短剧'),
+    ('listen', '听书') => tr('听书'),
+    ('novel', '小说') => tr('小说'),
+    _ => name,
+  };
+
   factory CatalogCategory.fromJson(Map<String, dynamic> json) =>
       CatalogCategory(
         json['id'] as String? ?? '',
         json['name'] as String? ?? '全部',
+        children: [
+          for (final child in json['children'] as List? ?? const [])
+            if (child case {'id': final String id, 'name': final String name})
+              CatalogCategory(id, name),
+        ],
       );
 }
 
 int intValue(Object? value) =>
     value is num ? value.toInt() : int.tryParse('$value') ?? 0;
+
+Map<String, dynamic> _jsonMap(Object? value) => value is Map<String, dynamic>
+    ? value
+    : Map<String, dynamic>.from(value as Map);
 
 class Drama {
   const Drama({
@@ -276,7 +321,27 @@ class Drama {
   }
 }
 
+bool sameDrama(Drama a, Drama b) =>
+    identical(a, b) ||
+    a.id == b.id &&
+        a.source == b.source &&
+        a.sourceId == b.sourceId &&
+        a.title == b.title &&
+        a.description == b.description &&
+        a.cover == b.cover &&
+        a.episodes == b.episodes &&
+        a.category == b.category &&
+        a.vipStatus == b.vipStatus &&
+        a.heat == b.heat &&
+        a.views == b.views &&
+        a.onlineDate == b.onlineDate &&
+        a.score == b.score &&
+        a.releaseStatus == b.releaseStatus &&
+        a.badge == b.badge &&
+        listEquals(a.tags, b.tags);
+
 bool _sameImage(String a, String b) {
+  if (a == b) return true;
   if (a.isEmpty) return false;
   final left = Uri.tryParse(a);
   final right = Uri.tryParse(b);
@@ -318,8 +383,25 @@ class Episode {
   String get label => named ? title.trim() : tr('第 {0} 集', [number]);
 }
 
-bool episodesNamed(List<Episode> episodes) =>
-    episodes.where((episode) => episode.named).length * 2 > episodes.length;
+final _episodesNamedCache = Expando<bool>();
+
+bool episodesNamed(List<Episode> episodes) {
+  if (episodes.isEmpty) return false;
+  if (_episodesNamedCache[episodes] case final cached?) return cached;
+  final threshold = episodes.length ~/ 2;
+  var named = 0;
+  var remaining = episodes.length;
+  for (final episode in episodes) {
+    if (episode.named && ++named > threshold) {
+      return _episodesNamedCache[episodes] = true;
+    }
+    remaining--;
+    if (named + remaining <= threshold) {
+      return _episodesNamedCache[episodes] = false;
+    }
+  }
+  return _episodesNamedCache[episodes] = named * 2 > episodes.length;
+}
 
 class DramaDetail {
   DramaDetail(
@@ -340,14 +422,9 @@ class DramaDetail {
 
   factory DramaDetail.fromJson(Map<String, dynamic> json) {
     final rows = json['chapters'] as List? ?? const [];
-    return DramaDetail(
-      Drama.fromJson(Map<String, dynamic>.from(json['drama'] as Map)),
-      [
-        for (var i = 0; i < rows.length; i++)
-          Episode(Map<String, dynamic>.from(rows[i] as Map), i + 1),
-      ],
-      warning: json['warning'] as String? ?? '',
-    );
+    return DramaDetail(Drama.fromJson(_jsonMap(json['drama'])), [
+      for (var i = 0; i < rows.length; i++) Episode(_jsonMap(rows[i]), i + 1),
+    ], warning: json['warning'] as String? ?? '');
   }
 }
 
@@ -375,19 +452,21 @@ class DramaSeason {
 
   factory DramaSeason.fromJson(Map<String, dynamic> json) => DramaSeason(
     number: json['number'] as int? ?? 0,
-    drama: Drama.fromJson(Map<String, dynamic>.from(json['drama'] as Map)),
+    drama: Drama.fromJson(_jsonMap(json['drama'])),
   );
 }
 
 class CatalogPage {
   CatalogPage(
     this.items, {
+    this.cumulative = false,
     this.hasMore = false,
     this.warning = '',
     this.page = 1,
     this.fresh = false,
   });
   final List<Drama> items;
+  final bool cumulative;
   final bool hasMore;
   final String warning;
   final int page;
@@ -395,7 +474,7 @@ class CatalogPage {
   factory CatalogPage.fromJson(Map<String, dynamic> json) => CatalogPage(
     [
       for (final row in json['items'] as List? ?? const [])
-        Drama.fromJson(Map<String, dynamic>.from(row as Map)),
+        Drama.fromJson(_jsonMap(row)),
     ],
     hasMore: json['hasMore'] == true,
     warning: json['warning'] as String? ?? '',
@@ -604,7 +683,7 @@ class WatchEntry {
     'updatedAt': updatedAt.toIso8601String(),
   };
   factory WatchEntry.fromJson(Map<String, dynamic> json) => WatchEntry(
-    drama: Drama.fromJson(Map<String, dynamic>.from(json['drama'] as Map)),
+    drama: Drama.fromJson(_jsonMap(json['drama'])),
     episode: intValue(json['episode']),
     position: (json['position'] as num?)?.toDouble() ?? 0,
     duration: (json['duration'] as num?)?.toDouble() ?? 0,
@@ -652,6 +731,27 @@ class DownloadJob {
   bool get active => state == 'queued' || state == 'downloading';
   bool get resumable => state == 'paused' || state == 'failed';
   bool get converting => state == 'converting';
+  bool sameSnapshot(DownloadJob other) =>
+      identical(this, other) ||
+      id == other.id &&
+          state == other.state &&
+          progress == other.progress &&
+          bytes == other.bytes &&
+          total == other.total &&
+          revision == other.revision &&
+          created == other.created &&
+          archived == other.archived &&
+          durationMs == other.durationMs &&
+          quality == other.quality &&
+          actualQuality == other.actualQuality &&
+          error == other.error &&
+          danmakuCached == other.danmakuCached &&
+          danmakuCount == other.danmakuCount &&
+          episode.number == other.episode.number &&
+          episode.title == other.episode.title &&
+          sameDrama(drama, other.drama) &&
+          mapEquals(episode.raw, other.episode.raw);
+
   String get stateLabel => switch (state) {
     'queued' => tr('等待下载'),
     'downloading' => tr('正在下载'),
@@ -664,11 +764,8 @@ class DownloadJob {
   };
   factory DownloadJob.fromJson(Map<String, dynamic> value) => DownloadJob(
     id: value['id'] as String? ?? '',
-    drama: Drama.fromJson(Map<String, dynamic>.from(value['drama'] as Map)),
-    episode: Episode(
-      Map<String, dynamic>.from(value['chapter'] as Map),
-      intValue(value['index']),
-    ),
+    drama: Drama.fromJson(_jsonMap(value['drama'])),
+    episode: Episode(_jsonMap(value['chapter']), intValue(value['index'])),
     state: value['state'] as String? ?? 'failed',
     bytes: intValue(value['bytes']),
     total: intValue(value['total']),

@@ -33,9 +33,15 @@ Future<void> checkModuleUpdatesAtStartup(
       _checked = true;
       return;
     }
+    if (!allowed() || store.profileEpoch != epoch) return;
+    final sources = installed.map((module) => module.indexUrl).toSet();
+    final index = await loadModuleIndexes(
+      store.moduleSubscriptions.where((s) => sources.contains(s.url)),
+      (url) => repository.moduleIndex(indexUrl: url),
+    );
     updates = availableModuleUpdates(
       installed,
-      (await repository.moduleIndex()).entries,
+      index.entries,
       preferences.ignored,
     );
     _checked = true;
@@ -80,14 +86,12 @@ Future<void> checkModuleUpdatesAtStartup(
           (_ModuleUpdateChoice.later, tr('稍后')),
         ])
           FocusRing(
-            radius: 20,
             child: TextButton(
               onPressed: () => Navigator.pop(dialog, choice),
               child: Text(label),
             ),
           ),
         FocusRing(
-          radius: 20,
           child: FilledButton(
             autofocus: true,
             onPressed: () => Navigator.pop(dialog, _ModuleUpdateChoice.update),
@@ -111,12 +115,13 @@ Future<void> checkModuleUpdatesAtStartup(
         store,
         [for (final update in updates) update.latest],
         enable: false,
+        updating: true,
         verb: tr('更新'),
         canContinue: () =>
             store.profile.admin && !store.locked && store.profileEpoch == epoch,
       );
       if (allowed() && store.profileEpoch == epoch) {
-        final text = result.succeeded == 0 && result.failed > 0
+        final text = result.succeeded == 0
             ? result.message
             : tr('更新完成：{0}', [result.message]);
         messenger.showSnackBar(SnackBar(content: Text(text)));

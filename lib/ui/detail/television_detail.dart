@@ -6,9 +6,14 @@ import 'package:flutter/services.dart';
 
 import '../../app_language.dart';
 import '../../content_translation.dart';
+import '../../download_collections.dart';
 import '../../drama_details.dart';
 import '../../local_store.dart';
 import '../../models.dart';
+import '../app_scope.dart';
+import '../downloads/download_actions.dart';
+import '../theme/app_theme.dart';
+import '../theme/motion.dart';
 import '../widgets/cover_image.dart';
 import '../widgets/translated_text.dart';
 import 'poster_glow.dart';
@@ -23,10 +28,10 @@ const _cellHeight = 48.0;
 const _rowGap = 10.0;
 const _columnGap = 8.0;
 const _rowExtent = _cellHeight + _rowGap;
-const _focusDuration = Duration(milliseconds: 150);
 const _focusShadow = [
   BoxShadow(color: Color(0x80000000), blurRadius: 22, offset: Offset(0, 8)),
 ];
+final _yearPattern = RegExp(r'^\d{4}');
 final _arrows = {
   LogicalKeyboardKey.arrowUp,
   LogicalKeyboardKey.arrowDown,
@@ -71,6 +76,18 @@ TextStyle _text(
 
 enum _Row { actions, seasons, ranges, grid }
 
+class _DownloadSelection {
+  final selected = <int>{};
+  final selectable = <int>{};
+  Set<int> downloaded = const {};
+  Set<int> queued = const {};
+  bool loading = true;
+  bool submitting = false;
+
+  bool available(int number) =>
+      !downloaded.contains(number) && !queued.contains(number);
+}
+
 class TelevisionDetail extends StatefulWidget {
   const TelevisionDetail({
     super.key,
@@ -82,6 +99,7 @@ class TelevisionDetail extends StatefulWidget {
     required this.onSeason,
     required this.onDescription,
     this.onOtherFollows,
+    this.downloadDetail,
   });
   final DramaDetails details;
   final LocalStore store;
@@ -91,6 +109,7 @@ class TelevisionDetail extends StatefulWidget {
   final ValueChanged<DramaSeason> onSeason;
   final VoidCallback onDescription;
   final VoidCallback? onOtherFollows;
+  final DramaDetail? downloadDetail;
 
   @override
   State<TelevisionDetail> createState() => TelevisionDetailState();
@@ -99,12 +118,16 @@ class TelevisionDetail extends StatefulWidget {
 class TelevisionDetailState extends State<TelevisionDetail> {
   final _focus = FocusNode();
   final _statusFocus = FocusNode(canRequestFocus: false, skipTraversal: true);
+  final _actionKeys = <GlobalKey>[];
+  final _seasonStripKey = GlobalKey();
   final _seasonKeys = <GlobalKey>[];
   final _rangeKeys = <GlobalKey>[];
   _Row _row = _Row.actions;
   int _action = 0;
+  _DownloadSelection? _selection;
   int? _season;
   int _range = 0;
+  Offset _rangeEntry = Offset.zero;
   int _top = 0;
   int? _cell;
   Object? _located;
@@ -128,23 +151,21 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   int get _end => math.min(_start + _rangeSize, _episodes.length);
   int get _rows => ((_end - _start) / _columns).ceil();
   int get _maxTop => math.max(0, _rows - 2);
-  int get _actionCount =>
-      2 +
-      (widget.onOtherFollows == null ? 0 : 1) +
-      (_details.drama.description.isEmpty ? 0 : 1);
+  int get _actionCount => _selection != null
+      ? 3
+      : 2 +
+            (widget.onOtherFollows == null ? 0 : 1) +
+            (_details.drama.description.isEmpty ? 0 : 1) +
+            (widget.downloadDetail == null ? 0 : 1);
 
-  int get _seasonIndex =>
-      _season ??
-      math.max(
-        0,
-        _details.seasons.indexWhere(
-          (season) => season.drama.id == _details.drama.id,
-        ),
-      );
+  int get _selectedSeason => _details.seasons.indexWhere(
+    (season) => season.drama.id == _details.drama.id,
+  );
+  int get _seasonIndex => _season ?? math.max(0, _selectedSeason);
 
   List<_Row> get _available => [
     _Row.actions,
-    if (_seasoned) _Row.seasons,
+    if (_seasoned && _selection == null) _Row.seasons,
     if (_ranged) _Row.ranges,
     if (_episodes.isNotEmpty) _Row.grid,
   ];
@@ -176,13 +197,23 @@ class TelevisionDetailState extends State<TelevisionDetail> {
     final key = (_details.drama.id, _episodes.length);
     if (key == _located) return;
     _located = key;
+    _selection = null;
     _cell = null;
     _season = null;
     _show(_details.currentIndex ?? 0);
+    _rangeEntry = Offset.zero;
+  }
+
+  void _setRange(int range, {bool down = false}) {
+    if (range == _range) return;
+    _rangeEntry = down
+        ? const Offset(0, 10)
+        : Offset(range > _range ? 16 : -16, 0);
+    _range = range;
   }
 
   void _show(int index) {
-    _range = index ~/ _rangeSize;
+    _setRange(index ~/ _rangeSize);
     _keep(index);
   }
 
@@ -284,7 +315,7 @@ class TelevisionDetailState extends State<TelevisionDetail> {
       _cell = math.min(cell + delta, _end - 1);
     } else if (_range + 1 < _rangeCount) {
       final column = (cell - _start) % _columns;
-      _range++;
+      _setRange(_range + 1, down: true);
       _top = 0;
       _cell = math.min(_start + column, _end - 1);
     }
@@ -301,14 +332,14 @@ class TelevisionDetailState extends State<TelevisionDetail> {
       case _Row.ranges:
         final range = (_range + delta).clamp(0, _rangeCount - 1);
         if (range != _range) {
-          _range = range;
+          _setRange(range);
           _top = 0;
         }
       case _Row.grid:
         final cell = (_cell! + delta).clamp(0, _episodes.length - 1);
         final range = cell ~/ _rangeSize;
         if (range != _range) {
-          _range = range;
+          _setRange(range);
           _top = delta > 0 ? 0 : _maxTop;
         }
         _cell = cell;
@@ -329,13 +360,27 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   void _activate() {
     switch (_row) {
       case _Row.actions:
-        _actionItems[_action].$5();
+        _actionItems[_action].$5?.call();
       case _Row.seasons:
         widget.onSeason(_details.seasons[_seasonIndex]);
       case _Row.ranges:
         _move(() => _enter(_Row.grid));
       case _Row.grid:
-        widget.onEpisode(_cell!);
+        final selection = _selection;
+        if (selection == null) {
+          widget.onEpisode(_cell!);
+          return;
+        }
+        final index = _cell!;
+        if (selection.loading ||
+            selection.submitting ||
+            !selection.available(_episodes[index].number)) {
+          return;
+        }
+        setState(() {
+          if (!selection.selected.remove(index)) selection.selected.add(index);
+          _action = selection.selected.isEmpty ? 1 : 2;
+        });
     }
   }
 
@@ -348,13 +393,68 @@ class TelevisionDetailState extends State<TelevisionDetail> {
         case _Row.seasons:
           _season = index;
         case _Row.ranges:
-          _range = index;
+          _setRange(index);
           _top = 0;
         case _Row.grid:
           _cell = index;
       }
     });
     _activate();
+  }
+
+  Future<void> _startDownload() async {
+    final selection = _DownloadSelection();
+    _move(() {
+      _selection = selection;
+      _action = 0;
+    });
+    try {
+      final jobs = await AppScope.of(context).repository.downloads();
+      if (!mounted || selection != _selection) return;
+      final marks = downloadMarks(jobs, _details.drama.id);
+      _move(() {
+        selection.downloaded = marks.downloaded;
+        selection.queued = marks.downloading;
+        final includeVip = widget.store.downloadPreferences.includeVip;
+        for (final (index, episode) in _episodes.indexed) {
+          if (selection.available(episode.number) &&
+              (includeVip || !episode.vip)) {
+            selection.selectable.add(index);
+          }
+        }
+        selection.loading = false;
+        _action = 1;
+        _enter(_Row.grid);
+      });
+    } catch (error) {
+      if (!mounted || selection != _selection) return;
+      _endDownload();
+      showMessage(context, error.toString());
+    }
+  }
+
+  void _endDownload() => _move(() {
+    _selection = null;
+    _row = _Row.actions;
+    _action = _actionCount - 1;
+  });
+
+  Future<void> _submitDownload(_DownloadSelection selection) async {
+    final detail = widget.downloadDetail;
+    if (detail == null || selection.selected.isEmpty || selection.submitting) {
+      return;
+    }
+    setState(() => selection.submitting = true);
+    final added = await downloadEpisodes(context, widget.store, detail, [
+      for (final index in selection.selected.toList()..sort())
+        detail.episodes[index],
+    ]);
+    if (!mounted || selection != _selection) return;
+    if (added) {
+      _endDownload();
+    } else {
+      setState(() => selection.submitting = false);
+    }
   }
 
   void _toggleFollow() => unawaited(
@@ -370,7 +470,8 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   void _reveal() => WidgetsBinding.instance.addPostFrameCallback((_) {
     if (!mounted) return;
     for (final key in [
-      if (_seasoned) _key(_seasonKeys, _seasonIndex),
+      if (_row == _Row.actions) _key(_actionKeys, _action),
+      if (_seasoned && _selection == null) _key(_seasonKeys, _seasonIndex),
       if (_ranged) _key(_rangeKeys, _range),
     ]) {
       final target = key.currentContext;
@@ -380,7 +481,11 @@ class TelevisionDetailState extends State<TelevisionDetail> {
         Scrollable.maybeOf(
           target,
           axis: Axis.horizontal,
-        )?.position.ensureVisible(box, alignment: .5, duration: _focusDuration),
+        )?.position.ensureVisible(
+          box,
+          alignment: .5,
+          duration: Motion.of(context, Motion.short),
+        ),
       );
     }
   });
@@ -397,12 +502,22 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   @override
   Widget build(BuildContext context) {
     _locate();
-    if (!_available.contains(_row)) _row = _Row.actions;
+    if (widget.downloadDetail == null) _selection = null;
+    if (!_available.contains(_row) || (_row == _Row.grid && _cell == null)) {
+      _row = _Row.actions;
+    }
     _action = _action.clamp(0, _actionCount - 1);
     return PopScope(
-      canPop: widget.onResume == null || (_row == _Row.actions && _action == 0),
+      canPop:
+          _selection == null &&
+          (widget.onResume == null || (_row == _Row.actions && _action == 0)),
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) focusPlay();
+        if (didPop || _selection?.submitting == true) return;
+        if (_selection != null) {
+          _endDownload();
+        } else {
+          focusPlay();
+        }
       },
       child: Actions(
         actions: {
@@ -501,7 +616,12 @@ class TelevisionDetailState extends State<TelevisionDetail> {
               SizedBox(height: translating ? 264 : 225, child: _header()),
         ),
       ),
-      if (_seasoned)
+      if (_selection != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(_inset, 26, _inset, 0),
+          child: SizedBox(height: 36, child: _downloadLegend()),
+        )
+      else if (_seasoned)
         Padding(padding: const EdgeInsets.only(top: 26), child: _seasonTabs()),
       if (_episodes.isEmpty)
         Padding(
@@ -544,7 +664,7 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   Widget _header() {
     final drama = _details.drama;
     final count = _episodes.isNotEmpty ? _episodes.length : drama.episodes;
-    final year = RegExp(r'^\d{4}').stringMatch(drama.onlineDate);
+    final year = _yearPattern.stringMatch(drama.onlineDate);
     final status = [
       if (drama.releaseStatus.isNotEmpty && drama.releaseStatus != 'unknown')
         drama.releaseLabel,
@@ -570,9 +690,9 @@ class TelevisionDetailState extends State<TelevisionDetail> {
         Align(
           alignment: Alignment.topLeft,
           child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              boxShadow: const [
+            decoration: ShapeDecoration(
+              shape: smoothShape(10),
+              shadows: const [
                 BoxShadow(
                   color: Color(0x73000000),
                   blurRadius: 30,
@@ -633,9 +753,9 @@ class TelevisionDetailState extends State<TelevisionDetail> {
                     children: [
                       for (final tag in drama.tags.take(12))
                         DecoratedBox(
-                          decoration: BoxDecoration(
+                          decoration: ShapeDecoration(
                             color: Colors.white.withValues(alpha: .08),
-                            borderRadius: BorderRadius.circular(4),
+                            shape: smoothShape(4),
                           ),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
@@ -700,7 +820,82 @@ class TelevisionDetailState extends State<TelevisionDetail> {
     );
   }
 
-  List<(IconData, String, FontWeight, double, VoidCallback)> get _actionItems {
+  Widget _downloadLegend() {
+    const color = Color(0xFFC9C9D3);
+    final style = _text(14, 20, color);
+    return Row(
+      spacing: 8,
+      children: [
+        if (_seasoned && _selectedSeason >= 0)
+          Flexible(
+            child: Text(
+              _details.seasons[_selectedSeason].label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style,
+            ),
+          ),
+        Text(tr('下载选集'), style: _text(16, 20, Colors.white, FontWeight.w700)),
+        const SizedBox(width: 8),
+        const Icon(Icons.download_done_rounded, size: 18, color: color),
+        Text(tr('已下载'), style: style),
+        const Icon(Icons.arrow_downward_rounded, size: 18, color: color),
+        Text(tr('已在队列'), style: style),
+        if (_episodes.any((episode) => episode.vip))
+          Expanded(
+            child: Text(
+              tr('VIP 集可能只包含试看内容'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style.copyWith(color: _scoreColor),
+            ),
+          ),
+      ],
+    );
+  }
+
+  List<(IconData, String, FontWeight, double, VoidCallback?)> get _actionItems {
+    if (_selection case final selection?) {
+      final selected = selection.selected;
+      final selectable = selection.selectable;
+      final all = selectable.isNotEmpty && selectable.every(selected.contains);
+      final busy = selection.loading || selection.submitting;
+      return [
+        (
+          Icons.close_rounded,
+          tr('取消'),
+          FontWeight.w500,
+          20.0,
+          selection.submitting ? null : _endDownload,
+        ),
+        (
+          Icons.select_all_rounded,
+          all ? tr('取消全选') : tr('全选'),
+          FontWeight.w500,
+          20.0,
+          busy || selectable.isEmpty
+              ? null
+              : () => setState(() {
+                  if (all) {
+                    selected.clear();
+                  } else {
+                    selected.addAll(selectable);
+                  }
+                }),
+        ),
+        (
+          Icons.download_rounded,
+          busy
+              ? tr('正在处理')
+              : selected.isEmpty
+              ? tr('下载')
+              : tr('下载 {0} 集', [selected.length]),
+          FontWeight.w700,
+          22.0,
+          busy || selected.isEmpty ? null : () => _submitDownload(selection),
+        ),
+      ];
+    }
     final watch = _details.watch;
     final episode = _episodes.isEmpty
         ? null
@@ -742,28 +937,45 @@ class TelevisionDetailState extends State<TelevisionDetail> {
           20.0,
           widget.onDescription,
         ),
+      if (widget.downloadDetail != null)
+        (
+          Icons.download_rounded,
+          tr('下载'),
+          FontWeight.w500,
+          20.0,
+          _startDownload,
+        ),
     ];
   }
 
   Widget _actions() {
     final buttons = _actionItems;
-    return Row(
+    return _tabStrip(
+      height: 40,
+      lead: 0,
+      trail: 0,
+      horizontalBleed: 12,
       spacing: 12,
       children: [
-        for (final (index, (icon, label, weight, padding, _))
+        for (final (index, (icon, label, weight, padding, action))
             in buttons.indexed)
           Builder(
+            key: _key(_actionKeys, index),
             builder: (context) {
               final focused = _focused(_Row.actions) && _action == index;
-              final color = focused ? _focusText : const Color(0xFFF2F2F5);
+              final color = action == null
+                  ? (focused ? Colors.black45 : Colors.white38)
+                  : focused
+                  ? _focusText
+                  : const Color(0xFFF2F2F5);
               return _Surface(
                 focused: focused,
                 scale: 1.06,
                 color: Colors.white.withValues(alpha: .12),
-                radius: 20,
+                radius: _selection == null ? 20 : AppRadius.control,
                 height: 40,
                 padding: padding,
-                onTap: () => _tap(_Row.actions, index),
+                onTap: action == null ? null : () => _tap(_Row.actions, index),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   spacing: 8,
@@ -785,21 +997,45 @@ class TelevisionDetailState extends State<TelevisionDetail> {
     required double spacing,
     required List<Widget> children,
     double trail = _inset,
-  }) => ClipRect(
-    clipper: const _BleedClip(),
-    child: SizedBox(
-      height: height,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        clipBehavior: Clip.none,
-        padding: EdgeInsets.only(left: lead, right: trail),
-        child: Row(spacing: spacing, children: children),
+    double horizontalBleed = 0,
+    int? selectedSeason,
+  }) {
+    final row = Row(spacing: spacing, children: children);
+    return ClipRect(
+      clipper: _BleedClip(horizontalBleed),
+      child: SizedBox(
+        height: height,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          padding: EdgeInsets.only(left: lead, right: trail),
+          child: selectedSeason == null || selectedSeason < 0
+              ? row
+              : TweenAnimationBuilder<double>(
+                  tween: Tween(end: selectedSeason.toDouble()),
+                  duration: Motion.of(context, Motion.short),
+                  curve: Motion.standard,
+                  child: row,
+                  builder: (context, position, child) => CustomPaint(
+                    key: _seasonStripKey,
+                    foregroundPainter: _SeasonIndicator(
+                      _seasonStripKey,
+                      _seasonKeys,
+                      position,
+                      children.length,
+                    ),
+                    child: child,
+                  ),
+                ),
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _seasonTabs() {
     final focusedRow = _focused(_Row.seasons);
+    final selectedIndex = _selectedSeason;
+    final focusedIndex = _seasonIndex;
     return ShaderMask(
       blendMode: BlendMode.dstIn,
       shaderCallback: (bounds) => const LinearGradient(
@@ -810,13 +1046,14 @@ class TelevisionDetailState extends State<TelevisionDetail> {
         height: 36,
         lead: _inset - 12,
         spacing: 6,
+        selectedSeason: selectedIndex,
         children: [
           for (final (index, season) in _details.seasons.indexed)
             Builder(
               key: _key(_seasonKeys, index),
               builder: (context) {
-                final focused = focusedRow && _seasonIndex == index;
-                final selected = season.drama.id == _details.drama.id;
+                final focused = focusedRow && focusedIndex == index;
+                final selected = index == selectedIndex;
                 return _Surface(
                   focused: focused,
                   scale: 1.06,
@@ -842,14 +1079,7 @@ class TelevisionDetailState extends State<TelevisionDetail> {
                           selected ? FontWeight.w700 : FontWeight.w400,
                         ),
                       ),
-                      Container(
-                        width: 16,
-                        height: 3,
-                        decoration: BoxDecoration(
-                          color: selected ? _accent : Colors.transparent,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
+                      const SizedBox(width: 16, height: 3),
                     ],
                   ),
                 );
@@ -894,7 +1124,7 @@ class TelevisionDetailState extends State<TelevisionDetail> {
                       color: selected
                           ? Colors.white.withValues(alpha: .14)
                           : Colors.transparent,
-                      radius: 14,
+                      radius: _selection == null ? 14 : 8,
                       height: 28,
                       padding: wide ? 9 : 12,
                       onTap: () => _tap(_Row.ranges, range),
@@ -943,14 +1173,32 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   }
 
   Widget _grid() {
+    final entry = _rangeEntry;
+    final duration = Motion.of(context, Motion.short);
+    return TweenAnimationBuilder<double>(
+      key: ValueKey((_details.drama.id, _range)),
+      tween: Tween(begin: entry == Offset.zero ? 1.0 : 0.0, end: 1.0),
+      duration: duration,
+      curve: Motion.enter,
+      builder: (context, progress, child) {
+        final t = duration == Duration.zero ? 1.0 : progress;
+        return Transform.translate(
+          offset: entry * (1 - t),
+          child: Opacity(opacity: .5 + .5 * t, child: child),
+        );
+      },
+      child: _gridRows(),
+    );
+  }
+
+  Widget _gridRows() {
     final current = _details.currentIndex;
     final focusedRow = _focused(_Row.grid);
     return SizedBox(
       height: _cellHeight * 3 + _rowGap * 2,
       child: TweenAnimationBuilder<double>(
-        key: ValueKey((_details.drama.id, _range)),
         tween: Tween(end: _top.toDouble()),
-        duration: _focusDuration,
+        duration: Motion.of(context, Motion.short),
         curve: Curves.easeOut,
         builder: (context, offset, _) => Stack(
           clipBehavior: Clip.none,
@@ -976,8 +1224,14 @@ class TelevisionDetailState extends State<TelevisionDetail> {
                             final index when index < _end => _EpisodeTile(
                               episode: _episodes[index],
                               focused: focusedRow && _cell == index,
-                              current: index == current,
-                              watched: current != null && index < current,
+                              current: _selection == null && index == current,
+                              watched:
+                                  _selection == null &&
+                                  current != null &&
+                                  index < current,
+                              selection: _selection,
+                              selected:
+                                  _selection?.selected.contains(index) ?? false,
                               onTap: () => _tap(_Row.grid, index),
                             ),
                             _ => const SizedBox.shrink(),
@@ -994,15 +1248,60 @@ class TelevisionDetailState extends State<TelevisionDetail> {
   }
 }
 
+class _SeasonIndicator extends CustomPainter {
+  const _SeasonIndicator(this.strip, this.tabs, this.position, this.count);
+
+  final GlobalKey strip;
+  final List<GlobalKey> tabs;
+  final double position;
+  final int count;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final parent = strip.currentContext?.findRenderObject();
+    if (parent is! RenderBox) return;
+    Offset? center(int index) {
+      final tab = tabs[index].currentContext?.findRenderObject();
+      if (tab is! RenderBox || !tab.hasSize) return null;
+      return tab.localToGlobal(tab.size.center(Offset.zero), ancestor: parent);
+    }
+
+    final value = position.clamp(0.0, count - 1.0);
+    final from = center(value.floor());
+    if (from == null) return;
+    final to = center(value.ceil()) ?? from;
+    final point = Offset.lerp(from, to, value - value.floor())!;
+    final rect = Rect.fromCenter(
+      center: point.translate(0, 11.5),
+      width: 16,
+      height: 3,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(2)),
+      Paint()..color = _accent,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_SeasonIndicator oldDelegate) =>
+      position != oldDelegate.position || count != oldDelegate.count;
+}
+
 class _BleedClip extends CustomClipper<Rect> {
-  const _BleedClip();
+  const _BleedClip(this.horizontal);
+  final double horizontal;
 
   @override
-  Rect getClip(Size size) =>
-      Rect.fromLTRB(0, -40, size.width, size.height + 40);
+  Rect getClip(Size size) => Rect.fromLTRB(
+    -horizontal,
+    -40,
+    size.width + horizontal,
+    size.height + 40,
+  );
 
   @override
-  bool shouldReclip(_BleedClip oldClipper) => false;
+  bool shouldReclip(_BleedClip oldClipper) =>
+      horizontal != oldClipper.horizontal;
 }
 
 class _Surface extends StatelessWidget {
@@ -1022,7 +1321,7 @@ class _Surface extends StatelessWidget {
   final double radius;
   final double height;
   final double padding;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final Widget child;
 
   @override
@@ -1030,12 +1329,14 @@ class _Surface extends StatelessWidget {
     onTap: onTap,
     child: AnimatedScale(
       scale: focused ? scale : 1,
-      duration: _focusDuration,
+      duration: Motion.of(context, Motion.short),
       child: DecoratedBox(
-        decoration: BoxDecoration(
+        decoration: ShapeDecoration(
           color: focused ? Colors.white : color,
-          borderRadius: BorderRadius.circular(radius),
-          boxShadow: focused ? _focusShadow : null,
+          shape: radius == height / 2
+              ? const StadiumBorder()
+              : smoothShape(radius),
+          shadows: focused ? _focusShadow : null,
         ),
         child: SizedBox(
           height: height,
@@ -1055,61 +1356,113 @@ class _EpisodeTile extends StatelessWidget {
     required this.focused,
     required this.current,
     required this.watched,
+    required this.selection,
+    required this.selected,
     required this.onTap,
   });
   final Episode episode;
   final bool focused;
   final bool current;
   final bool watched;
+  final _DownloadSelection? selection;
+  final bool selected;
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => _Surface(
-    focused: focused,
-    scale: 1.1,
-    color: Colors.white.withValues(alpha: .07),
-    radius: 8,
-    height: _cellHeight,
-    onTap: onTap,
-    child: Stack(
-      fit: StackFit.expand,
-      children: [
-        Center(
-          child: Text(
-            '${episode.number}',
-            style: _text(
-              17,
-              22,
-              focused
-                  ? _focusText
-                  : current
-                  ? Colors.white
-                  : watched
-                  ? const Color(0xFF85859A)
-                  : const Color(0xFFD2D2DC),
-              current ? FontWeight.w700 : FontWeight.w500,
-            ),
-          ),
-        ),
-        if (current)
-          const Positioned(
-            top: 6,
-            right: 6,
-            child: DecoratedBox(
-              decoration: BoxDecoration(color: _accent, shape: BoxShape.circle),
-              child: SizedBox.square(dimension: 6),
-            ),
-          ),
-        if (episode.vip)
-          Positioned(
-            top: 4,
-            left: 6,
+  Widget build(BuildContext context) {
+    final downloaded = selection?.downloaded.contains(episode.number) ?? false;
+    final queued = selection?.queued.contains(episode.number) ?? false;
+    final blocked = downloaded || queued;
+    return _Surface(
+      focused: focused,
+      scale: 1.1,
+      color: selected
+          ? _accent.withValues(alpha: .42)
+          : Colors.white.withValues(alpha: .07),
+      radius: selection == null ? 8 : AppRadius.item,
+      height: _cellHeight,
+      onTap: blocked ? null : onTap,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
             child: Text(
-              'VIP',
-              style: _text(9, 12, _scoreColor, FontWeight.w800),
+              '${episode.number}',
+              style: _text(
+                17,
+                22,
+                focused
+                    ? _focusText
+                    : current
+                    ? Colors.white
+                    : watched || blocked
+                    ? const Color(0xFF85859A)
+                    : const Color(0xFFD2D2DC),
+                current ? FontWeight.w700 : FontWeight.w500,
+              ),
             ),
           ),
-      ],
-    ),
-  );
+          if (selection != null)
+            Positioned(
+              top: 6,
+              right: 7,
+              child: blocked
+                  ? Icon(
+                      downloaded
+                          ? Icons.download_done_rounded
+                          : Icons.arrow_downward_rounded,
+                      size: 15,
+                      color: focused ? _focusText : Colors.white54,
+                    )
+                  : Container(
+                      width: 13,
+                      height: 13,
+                      decoration: ShapeDecoration(
+                        color: selected
+                            ? (focused ? _focusText : Colors.white)
+                            : null,
+                        shape: smoothShape(
+                          4,
+                          side: selected
+                              ? BorderSide.none
+                              : BorderSide(
+                                  color: focused ? _focusText : Colors.white54,
+                                  width: 1.5,
+                                ),
+                        ),
+                      ),
+                      child: selected
+                          ? Icon(
+                              Icons.check_rounded,
+                              size: 12,
+                              color: focused ? Colors.white : _focusText,
+                            )
+                          : null,
+                    ),
+            ),
+          if (current)
+            const Positioned(
+              top: 6,
+              right: 6,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: _accent,
+                  shape: BoxShape.circle,
+                ),
+                child: SizedBox.square(dimension: 6),
+              ),
+            ),
+          if (episode.vip)
+            Positioned(
+              top: 4,
+              left: 6,
+              child: Text(
+                'VIP',
+                style: _text(9, 12, _scoreColor, FontWeight.w800),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

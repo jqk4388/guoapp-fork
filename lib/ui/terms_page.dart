@@ -6,18 +6,19 @@ import '../app_build.dart';
 import '../app_language.dart';
 import '../local_store.dart';
 import 'app_scope.dart';
+import 'theme/app_theme.dart';
 import 'widgets/focus_ring.dart';
 
 const termsVersion = 2;
 List<String> get _clauses => [
-  tr('{0} 是开源软件，框架与模块商店中的站源模块代码公开，仅供个人学习与技术研究，**不收费，不提供任何付费服务**。', [appName]),
+  tr('{0} 是开源软件，框架代码公开，仅供个人学习与技术研究，**不收费，不提供任何付费服务**。', [appName]),
   tr('{0} 与红果短剧及其他各站源的运营方**无任何关联**，未获得其授权或认可；文中提到的名称和商标归各自权利人所有。', [appName]),
   tr(
     '{0} 本身**不存储、不上传、不分发任何影视内容**，所有内容均来自第三方站点，版权归原权利人所有；应用不解除源站 VIP 或其他授权限制。',
     [appName],
   ),
   tr(
-    '除内置的红果外，站源以模块形式由你自行安装，模块会访问安装时列出的第三方站点；**从文件或地址安装的模块未经模块商店收录，请只安装可信来源的模块，由此产生的后果由你自行承担**。',
+    '除内置的红果外，站源以模块形式由你自行安装，模块会访问安装时列出的第三方站点；**请只订阅可信的仓库、安装可信来源的模块，由此产生的后果由你自行承担**。',
   ),
   tr('通过本应用观看或下载的内容仅供试看和个人学习交流，**请于下载后 24 小时内删除**；如喜欢相关作品，请支持正版。'),
   tr('**不得在任何公开平台（如社交媒体、短视频平台、论坛、公开群组等）宣传、分享本应用及其安装包、下载链接或通过本应用获取的内容**。'),
@@ -98,11 +99,16 @@ class _TermsPageState extends State<TermsPage> {
                   )
                 : const EdgeInsets.symmetric(horizontal: 16, vertical: 48),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
+              constraints: const BoxConstraints(maxWidth: 680),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 spacing: 8,
                 children: [
+                  Icon(
+                    Icons.fact_check_outlined,
+                    size: 38,
+                    color: theme.colorScheme.primary,
+                  ),
                   Semantics(
                     header: true,
                     child: Text(
@@ -121,14 +127,21 @@ class _TermsPageState extends State<TermsPage> {
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(
+                    value: _checked.where((v) => v).length / _checked.length,
+                    borderRadius: BorderRadius.circular(8),
+                    backgroundColor: theme.colorScheme.surfaceContainerHighest,
+                  ),
+                  const SizedBox(height: 4),
                   for (final (index, clause) in _clauses.indexed)
                     MergeSemantics(
                       child: FocusRing(
-                        radius: 8,
+                        radius: 18,
                         scale: 1,
                         child: Material(
-                          type: MaterialType.transparency,
-                          borderRadius: BorderRadius.circular(8),
+                          color: theme.colorScheme.surfaceContainer,
+                          shape: smoothShape(18),
                           clipBehavior: Clip.antiAlias,
                           child: InkWell(
                             autofocus: television && index == 0,
@@ -150,7 +163,7 @@ class _TermsPageState extends State<TermsPage> {
                                     padding: const EdgeInsets.fromLTRB(
                                       0,
                                       12,
-                                      8,
+                                      16,
                                       12,
                                     ),
                                     child: Text.rich(
@@ -179,7 +192,6 @@ class _TermsPageState extends State<TermsPage> {
                     ),
                   const SizedBox(height: 8),
                   FocusRing(
-                    radius: 24,
                     child: FilledButton(
                       style: const ButtonStyle(
                         minimumSize: WidgetStatePropertyAll(

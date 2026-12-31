@@ -66,13 +66,12 @@ func (stream *nativeStreamServer) cencRange(ctx context.Context, session *native
 	request.Header.Set("User-Agent", UserAgent)
 	request.Header.Set("Referer", session.referer)
 	request.Header.Set("Range", "bytes="+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10))
-	response, err := stream.nativeRequest(request)
+	response, err := stream.videoRequest(session, nativeStreamAsset{kind: "media", address: address}, request)
 	if err != nil {
 		return nil, 0, err
 	}
-	_, size, found := strings.Cut(response.Header.Get("Content-Range"), "/")
-	total, err := strconv.ParseInt(size, 10, 64)
-	if response.StatusCode != http.StatusPartialContent || !found || err != nil {
+	a, b, total, valid := nativeContentRange(response.Header.Get("Content-Range"))
+	if response.StatusCode != http.StatusPartialContent || !valid || a != start || b != min(end, total-1) || (response.ContentLength >= 0 && response.ContentLength != b-a+1) {
 		_ = response.Body.Close()
 		return nil, 0, fmt.Errorf("视频服务器不支持按位置读取（HTTP %d）", response.StatusCode)
 	}
@@ -129,6 +128,10 @@ func (stream *nativeStreamServer) cencLayout(ctx context.Context, session *nativ
 	if err != nil {
 		return nil, err
 	}
+	var prefix []byte
+	if asset.localFile == "" && len(asset.data) == 0 && len(data) > 0 && total > 0 {
+		prefix = data
+	}
 	for range 64 {
 		if position+16 > origin+int64(len(data)) {
 			if position+16 > total {
@@ -173,10 +176,43 @@ func (stream *nativeStreamServer) cencLayout(ctx context.Context, session *nativ
 		if err != nil {
 			return nil, err
 		}
+		if len(prefix) > 0 {
+			session.cencPrefix = prefix
+			session.cencPrefixTotal = total
+		}
 		session.cenc = layout
 		return layout, nil
 	}
 	return nil, errCENCLayout
+}
+
+func (stream *nativeStreamServer) warmCENC(token string) {
+	stream.mu.Lock()
+	session := stream.sessions[token]
+	stream.mu.Unlock()
+	if session == nil || len(session.cencKey) == 0 {
+		return
+	}
+	var asset nativeStreamAsset
+	var found bool
+	session.mu.Lock()
+	for _, candidate := range session.assets {
+		if candidate.kind == "media" && candidate.localFile == "" {
+			asset = candidate
+			found = true
+			break
+		}
+	}
+	session.mu.Unlock()
+	if !found {
+		return
+	}
+	ctx, cancel := context.WithTimeout(
+		providerMediaContext(withProxySource(session.ctx, session.source), session.credentials),
+		8*time.Second,
+	)
+	defer cancel()
+	_, _ = stream.cencLayout(ctx, session, asset)
 }
 
 func (stream *nativeStreamServer) nativeDecrypt(ctx context.Context, token string, media ProviderMedia) error {
@@ -260,6 +296,11 @@ func (stream *nativeStreamServer) nativeServeDecrypted(ctx context.Context, writ
 		respond()
 		return
 	}
+	if len(layout.moov) > 0 && start >= layout.start && end < layout.start+int64(len(layout.moov)) {
+		respond()
+		_, _ = writer.Write(layout.moov[start-layout.start : end-layout.start+1])
+		return
+	}
 	if asset.localFile != "" {
 		file, err := os.Open(asset.localFile)
 		if err != nil {
@@ -277,9 +318,15 @@ func (stream *nativeStreamServer) nativeServeDecrypted(ctx context.Context, writ
 	}
 	var cached []byte
 	upstreamStart := start
-	if len(asset.data) > 0 && asset.total == layout.total && start < int64(len(asset.data)) {
-		cachedEnd := min(end+1, int64(len(asset.data)))
-		cached = asset.data[start:cachedEnd]
+	prefixData := asset.data
+	prefixTotal := asset.total
+	if len(prefixData) == 0 && len(session.cencPrefix) > 0 && session.cencPrefixTotal == layout.total {
+		prefixData = session.cencPrefix
+		prefixTotal = session.cencPrefixTotal
+	}
+	if len(prefixData) > 0 && prefixTotal == layout.total && start < int64(len(prefixData)) {
+		cachedEnd := min(end+1, int64(len(prefixData)))
+		cached = prefixData[start:cachedEnd]
 		upstreamStart = cachedEnd
 	}
 	var response *http.Response
@@ -304,9 +351,10 @@ func cencWriteCached(writer http.ResponseWriter, cached []byte, layout *cencLayo
 	buf := getStreamCopyBuffer()
 	defer putStreamCopyBuffer(buf)
 	chunk := buf[:]
+	cursor := -1
 	for offset := int64(0); offset < int64(len(cached)); {
 		size := copy(chunk, cached[offset:])
-		layout.apply(start+offset, chunk[:size])
+		layout.applyAt(start+offset, chunk[:size], &cursor)
 		if _, writeErr := writer.Write(chunk[:size]); writeErr != nil {
 			return false
 		}
@@ -319,10 +367,12 @@ func cencWriteDecrypted(writer http.ResponseWriter, reader io.Reader, layout *ce
 	buf := getStreamCopyBuffer()
 	defer putStreamCopyBuffer(buf)
 	buffer := buf[:]
+	cursor := -1
 	for offset := start; offset <= end; {
-		size, err := io.ReadFull(reader, buffer[:min(int64(len(buffer)), end-offset+1)])
+		limit := min(int64(len(buffer)), end-offset+1)
+		size, err := reader.Read(buffer[:limit])
 		if size > 0 {
-			layout.apply(offset, buffer[:size])
+			layout.applyAt(offset, buffer[:size], &cursor)
 			if _, writeErr := writer.Write(buffer[:size]); writeErr != nil {
 				return
 			}

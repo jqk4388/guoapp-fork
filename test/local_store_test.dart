@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:duanju_app/drama_skip_range.dart';
 import 'package:duanju_app/follow_state.dart';
 import 'package:duanju_app/local_files.dart';
 import 'package:duanju_app/local_profiles.dart';
@@ -8,6 +9,7 @@ import 'package:duanju_app/local_snapshot.dart';
 import 'package:duanju_app/local_store.dart';
 import 'package:duanju_app/models.dart';
 import 'package:duanju_app/playback_preferences.dart';
+import 'package:duanju_app/source_modules.dart';
 import 'package:duanju_app/theme_color.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
@@ -29,7 +31,7 @@ class _FailingFiles extends LocalFiles {
   }
 
   @override
-  Future<void> persist(File file, String content, {bool flush = true}) async {
+  Future<void> persist(File file, List<int> content, {bool flush = true}) async {
     writes++;
     flushes.add(flush);
     switch (failure) {
@@ -66,6 +68,36 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final first = drama('1', title: '旧资料');
   final second = drama('2', title: '新资料');
+
+  test(
+    'unrelated preferences keep library views, permission changes rebuild them',
+    () async {
+      final store = await openStore();
+      await store.toggleFavorite(first);
+      await store.saveWatch(watching(first));
+      final favorites = store.favorites;
+      final history = store.history;
+      final sources = store.sources;
+      final revision = store.libraryRevision;
+      await store.setThemeMode('dark');
+      await store.setPlayerWide(true);
+      await store.setPlaybackPreferences(const PlaybackPreferences(speed: 2));
+      await store.rememberSearch('新剧');
+      expect(store.favorites, same(favorites));
+      expect(store.history, same(history));
+      expect(store.sources, same(sources));
+      expect(store.libraryRevision, revision);
+      expect(store.playbackPreferences.speed, 2);
+      await store.setSourceEnabled(first.source, false);
+      expect(store.libraryRevision, greaterThan(revision));
+      expect(store.favorites, isEmpty);
+      expect(store.history, isEmpty);
+      expect(store.sources.any((source) => source.id == first.source), isFalse);
+      await store.setSourceEnabled(first.source, true);
+      expect(store.favorites.single.id, first.id);
+      expect(store.history.single.drama.id, first.id);
+    },
+  );
 
   group('migration', () {
     test('a v1 snapshot and standalone settings move into files', () async {
@@ -429,6 +461,163 @@ void main() {
     });
   });
 
+  test('frame refresh is local and notifies app config', () async {
+    final store = await _open();
+    expect(store.frameKeepAlive, isFalse);
+    var changes = 0;
+    store.appConfig.addListener(() => changes++);
+    await store.setFrameKeepAlive(true);
+    expect(changes, 1);
+    expect(store.frameKeepAlive, isTrue);
+    final backup = await store.exportBackup();
+    expect(jsonDecode(backup), isNot(contains('frameKeepAlive')));
+    final restarted = await restartStore(store);
+    expect(restarted.frameKeepAlive, isTrue);
+    await restarted.setFrameKeepAlive(false);
+    await restarted.importBackup(backup);
+    expect(restarted.frameKeepAlive, isFalse);
+  });
+
+  const indexUrl = 'https://one.example/index.json';
+  const otherUrl = 'https://two.example/index.json';
+  const local = ModuleSubscription(
+    name: 'Local',
+    url: indexUrl,
+    enabled: false,
+  );
+  const other = ModuleSubscription(name: 'Other', url: otherUrl);
+
+  group('module subscriptions', () {
+    test('fresh and migrated stores have no default repository', () async {
+      for (final store in [
+        await _open(),
+        await _open({LocalSnapshot.storageKey: _snapshot({})}),
+      ]) {
+        expect(store.moduleSubscriptions, isEmpty);
+        expect(store.selectedModuleIndexUrl, isEmpty);
+        expect(
+          jsonDecode(await store.exportBackup()),
+          isNot(contains('moduleSubscriptions')),
+        );
+      }
+    });
+
+    test('only admins can edit the shared device list and selection', () async {
+      final store = await _open();
+      const raw = 'https://ONE.example/index.json';
+      await store.setModuleSubscriptions([
+        const ModuleSubscription(name: ' Local ', url: raw, enabled: false),
+        other,
+      ], selectedUrl: raw);
+      await store.saveProfile(name: 'Viewer', sources: [], download: false);
+      await store.switchProfile(store.profiles.last.id);
+      final restarted = await restartStore(store);
+      expect(restarted.profile.admin, isFalse);
+      expect(restarted.moduleSubscriptions.map((item) => item.toJson()), [
+        local.toJson(),
+        other.toJson(),
+      ]);
+      expect(restarted.selectedModuleIndexUrl, indexUrl);
+      await expectLater(
+        restarted.setModuleSubscriptions([], selectedUrl: ''),
+        throwsStateError,
+      );
+      await restarted.switchProfile('default');
+      expect(restarted.moduleSubscriptions, hasLength(2));
+      await restarted.setModuleSubscriptions([other], selectedUrl: '');
+      final cleared = await restartStore(restarted);
+      expect(cleared.moduleSubscriptions.single.url, otherUrl);
+      expect(cleared.selectedModuleIndexUrl, isEmpty);
+    });
+
+    test(
+      'invalid changes leave the device list and selection intact',
+      () async {
+        final store = await _open();
+        final full = [
+          for (var i = 0; i < maxModuleSubscriptions; i++)
+            ModuleSubscription(
+              name: 'Repo $i',
+              url: 'https://example.org/$i/index.json',
+            ),
+        ];
+        await store.setModuleSubscriptions(full, selectedUrl: full.last.url);
+        for (final (items, selected) in [
+          ([...full, other], ''),
+          (
+            [
+              local,
+              const ModuleSubscription(
+                name: 'Copy',
+                url: 'https://ONE.example/index.json',
+              ),
+            ],
+            '',
+          ),
+          (
+            [
+              const ModuleSubscription(
+                name: 'Bad',
+                url: 'http://one.example/index.json',
+              ),
+            ],
+            '',
+          ),
+          ([local], otherUrl),
+        ]) {
+          await expectLater(
+            store.setModuleSubscriptions(items, selectedUrl: selected),
+            throwsFormatException,
+          );
+        }
+        final restarted = await restartStore(store);
+        expect(
+          restarted.moduleSubscriptions,
+          hasLength(maxModuleSubscriptions),
+        );
+        expect(restarted.selectedModuleIndexUrl, full.last.url);
+      },
+    );
+
+    test('failed writes do not activate subscriptions or stage imports', () async {
+      final files = _FailingFiles(temporaryFiles().root);
+      final store = await openStore({}, null, files);
+      await store.setModuleSubscriptions([local], selectedUrl: indexUrl);
+      final source = await _open();
+      await source.setModuleSubscriptions([other], selectedUrl: otherUrl);
+      final backup = await source.exportBackup(
+        modules: ['sample'],
+        moduleOrigins: {'sample': otherUrl},
+      );
+      files.failure = 'throw';
+      await expectLater(
+        store.setModuleSubscriptions([other], selectedUrl: otherUrl),
+        throwsStateError,
+      );
+      await expectLater(store.importBackup(backup), throwsStateError);
+      expect(store.moduleSubscriptions.single.url, indexUrl);
+      expect(store.selectedModuleIndexUrl, indexUrl);
+      expect(store.takeRestoredSubscriptions(), isEmpty);
+      expect(store.takeRestoredModuleOrigins(), isEmpty);
+      expect(store.takeRestoredModules(), isEmpty);
+    });
+
+    test('invalid local entries cannot activate a repository', () async {
+      final store = await _open();
+      await store.files.write('settings.json', {
+        'moduleSubscriptions': [
+          other.toJson(),
+          {'url': 'http://one.example'},
+        ],
+        'selectedModuleIndexUrl': otherUrl,
+      });
+      final restarted = await restartStore(store);
+      expect(restarted.configurationError, isNull);
+      expect(restarted.moduleSubscriptions, isEmpty);
+      expect(restarted.selectedModuleIndexUrl, isEmpty);
+    });
+  });
+
   group('backup', () {
     test('a round trip restores records and settings', () async {
       final store = await _open({'plugin_secret': 'stays-local'});
@@ -489,7 +678,7 @@ void main() {
         expect(
           [for (final site in SourceSite.values) site.id],
           [
-            'guipian',
+            if (allSourcesEnabled) 'guipian',
             'hongguo',
             ...original.where((id) => id != 'guipian' && id != 'hongguo'),
           ],
@@ -505,6 +694,10 @@ void main() {
         final restarted = await restartStore(store);
         expect(restarted.sourceOrder, ['hongguo', 'guipian']);
         expect(SourceSite.values.take(2).map((site) => site.id), [
+          'hongguo',
+          if (allSourcesEnabled) 'guipian',
+        ]);
+        expect(SourceSite.allValues.take(2).map((site) => site.id), [
           'hongguo',
           'guipian',
         ]);
@@ -528,6 +721,237 @@ void main() {
       expect(store.takeRestoredModules(), ['hongguo', 'guipian']);
       expect(store.takeRestoredModules(), isEmpty);
     });
+
+    test(
+      'only explicit origins and new subscriptions are offered once',
+      () async {
+        final source = await _open();
+        const renamed = ModuleSubscription(name: 'Remote', url: indexUrl);
+        await source.setModuleSubscriptions([
+          renamed,
+          other,
+        ], selectedUrl: otherUrl);
+        const removedUrl = 'https://removed.example/index.json';
+        const ids = ['hongguo', 'bound', 'manual', 'legacy', 'removed'];
+        final content = await source.exportBackup(
+          modules: ids,
+          moduleOrigins: {
+            'bound': 'https://TWO.example/index.json',
+            'manual': '',
+            'removed': removedUrl,
+            'not_installed': indexUrl,
+          },
+        );
+        final backup = jsonDecode(content) as Map;
+        expect(backup['modules'], ids);
+        expect(backup['moduleOrigins'], {
+          'bound': otherUrl,
+          'removed': removedUrl,
+        });
+        expect(backup['moduleSubscriptions'], [
+          renamed.toJson(),
+          other.toJson(),
+        ]);
+        expect(backup, isNot(contains('selectedModuleIndexUrl')));
+
+        final store = await _open();
+        await store.setModuleSubscriptions([local], selectedUrl: indexUrl);
+        store.validateBackup(content);
+        expect(store.takeRestoredSubscriptions(), isEmpty);
+        await store.importBackup(content);
+        expect(store.moduleSubscriptions.single.toJson(), local.toJson());
+        expect(store.selectedModuleIndexUrl, indexUrl);
+        expect(store.takeRestoredModules(), ids);
+        expect(store.takeRestoredModuleOrigins(), backup['moduleOrigins']);
+        expect(
+          store.takeRestoredSubscriptions().single.toJson(),
+          other.toJson(),
+        );
+        expect(store.takeRestoredModuleOrigins(), isEmpty);
+        expect(store.takeRestoredSubscriptions(), isEmpty);
+        final restarted = await restartStore(store);
+        expect(restarted.moduleSubscriptions.single.toJson(), local.toJson());
+        expect(restarted.selectedModuleIndexUrl, indexUrl);
+        expect(await restarted.exportBackup(), isNot(contains(otherUrl)));
+      },
+    );
+
+    test(
+      'a subscription-only restore waits for explicit admin approval',
+      () async {
+        final store = await _open();
+        final source = await _open();
+        await source.setModuleSubscriptions([local], selectedUrl: indexUrl);
+        await store.importBackup(await source.exportBackup());
+        expect(store.takeRestoredModules(), isEmpty);
+        expect(store.moduleSubscriptions, isEmpty);
+        expect((await restartStore(store)).moduleSubscriptions, isEmpty);
+        final pending = store.takeRestoredSubscriptions();
+        expect(pending.single.toJson(), local.toJson());
+        await store.setModuleSubscriptions(pending, selectedUrl: '');
+        expect(
+          (await restartStore(store)).moduleSubscriptions.single.enabled,
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'legacy imports clear pending data without inferring origins',
+      () async {
+        final store = await _open();
+        await store.setModuleSubscriptions([local], selectedUrl: indexUrl);
+        final backup =
+            jsonDecode(
+                  await store.exportBackup(
+                    modules: ['legacy'],
+                    moduleOrigins: {'legacy': otherUrl},
+                  ),
+                )
+                as Map;
+        backup['moduleSubscriptions'] = [other.toJson()];
+        await store.importBackup(jsonEncode(backup));
+        backup
+          ..remove('moduleSubscriptions')
+          ..remove('moduleOrigins');
+        await store.importBackup(jsonEncode(backup));
+        expect(store.takeRestoredModules(), ['legacy']);
+        expect(store.takeRestoredSubscriptions(), isEmpty);
+        expect(store.takeRestoredModuleOrigins(), isEmpty);
+        expect(store.selectedModuleIndexUrl, indexUrl);
+      },
+    );
+
+    test(
+      'recovery preserves subscriptions after a failed device settings read',
+      () async {
+        final files = _FailingFiles(temporaryFiles().root);
+        final store = await openStore({}, null, files);
+        await store.setModuleSubscriptions([local], selectedUrl: indexUrl);
+        files.unreadable = true;
+        final damaged = await restartStore(store);
+        files.unreadable = false;
+        expect(damaged.configurationError, isNotNull);
+        final source = await _open();
+        await source.saveProfile(
+          id: 'default',
+          name: 'Admin',
+          sources: [],
+          download: true,
+          pin: '123456',
+        );
+        await source.setModuleSubscriptions([other], selectedUrl: otherUrl);
+        await damaged.recoverBackup(await source.exportBackup(), pin: '123456');
+        expect(damaged.locked, isTrue);
+        expect(damaged.takeRestoredSubscriptions(), isEmpty);
+        await expectLater(
+          damaged.setModuleSubscriptions([], selectedUrl: ''),
+          throwsStateError,
+        );
+        await damaged.switchProfile('default', pin: '123456');
+        expect(damaged.takeRestoredSubscriptions().single.url, otherUrl);
+        expect(damaged.moduleSubscriptions.single.toJson(), local.toJson());
+        expect(damaged.selectedModuleIndexUrl, indexUrl);
+      },
+    );
+
+    test('invalid subscriptions and origins fail before restoration', () async {
+      final store = await _open();
+      final original = await store.exportBackup(modules: ['sample', 'hongguo']);
+      final data = jsonDecode(original) as Map;
+      for (final invalid in [
+        {
+          'moduleSubscriptions': [local.toJson(), local.toJson()],
+        },
+        {
+          'moduleSubscriptions': List.filled(
+            maxModuleSubscriptions + 1,
+            other.toJson(),
+          ),
+        },
+        {
+          'moduleSubscriptions': [false],
+        },
+        {
+          'moduleSubscriptions': [
+            {...other.toJson(), 'enabled': 'false'},
+          ],
+        },
+        {
+          'moduleOrigins': ['sample'],
+        },
+        {
+          'moduleOrigins': {'unknown': indexUrl},
+        },
+        {
+          'moduleOrigins': {'hongguo': indexUrl},
+        },
+        {
+          'moduleOrigins': {'sample': false},
+        },
+        {
+          'moduleOrigins': {'sample': 'http://one.example/index.json'},
+        },
+      ]) {
+        await expectLater(
+          store.importBackup(
+            jsonEncode({...data, 'themeMode': 'dark', ...invalid}),
+          ),
+          throwsFormatException,
+        );
+      }
+      expect(store.themeMode, 'system');
+      expect(store.takeRestoredModules(), isEmpty);
+      expect(store.takeRestoredModuleOrigins(), isEmpty);
+      expect(store.takeRestoredSubscriptions(), isEmpty);
+    });
+
+    test(
+      'module lists, origins, order and switches support up to 1024 entries',
+      () async {
+        final store = await _open();
+        final ids = [for (var i = 0; i < 1024; i++) 'source_$i'];
+        await store.setSourceOrder(ids);
+        final origins = {for (final id in ids) id: indexUrl};
+        final backup =
+            jsonDecode(
+                  await store.exportBackup(
+                    modules: ids,
+                    moduleOrigins: origins,
+                  ),
+                )
+                as Map;
+        backup['sourceSwitches'] = {for (final id in ids) id: false};
+        final restored = await _open();
+        await restored.importBackup(jsonEncode(backup));
+        expect(restored.takeRestoredModules(), ids);
+        expect(restored.takeRestoredModuleOrigins(), origins);
+        expect(restored.sourceOrder, ids);
+        expect(restored.sourceEnabled(ids.last), isFalse);
+        expect(
+          (jsonDecode(await restored.exportBackup()) as Map)['sourceSwitches'],
+          backup['sourceSwitches'],
+        );
+        for (final key in [
+          'modules',
+          'sourceOrder',
+          'sourceSwitches',
+          'moduleOrigins',
+        ]) {
+          final oversized = jsonDecode(jsonEncode(backup)) as Map;
+          final entries = oversized[key];
+          if (entries is List) {
+            entries.add('extra');
+          } else {
+            entries['extra'] = key == 'moduleOrigins' ? indexUrl : false;
+          }
+          expect(
+            () => restored.validateBackup(jsonEncode(oversized)),
+            throwsFormatException,
+          );
+        }
+      },
+    );
 
     test('older backups without newer fields still import', () async {
       final store = await _open();
@@ -843,6 +1267,32 @@ void main() {
         expect(store.following(first.id)?.newEpisodes, 5);
       },
     );
+
+    test('refreshDramas merges duplicate ids in one batch without losing earlier fields', () async {
+      final store = await _open();
+      await store.toggleFavorite(first);
+      await store.saveWatch(watching(first));
+
+      await store.refreshDramas([
+        Drama(
+          id: first.id,
+          source: first.source,
+          title: first.title,
+          cover: 'https://example.com/new-cover.jpg',
+        ),
+        Drama(
+          id: first.id,
+          source: first.source,
+          title: first.title,
+          episodes: 99,
+        ),
+      ]);
+
+      expect(store.favorites.single.cover, 'https://example.com/new-cover.jpg');
+      expect(store.favorites.single.episodes, 99);
+      expect(store.watched(first.id)?.drama.cover, 'https://example.com/new-cover.jpg');
+      expect(store.watched(first.id)?.drama.episodes, 99);
+    });
   });
 
   test('a recent search can be forgotten on its own', () async {
@@ -904,5 +1354,118 @@ void main() {
     expect(store.preferences.getKeys(), isEmpty);
     await store.setCheckUpdates(false);
     expect(store.files.root.existsSync(), isFalse);
+  });
+
+  group('drama skip ranges', () {
+    test('reads, writes, clears and persists per drama', () async {
+      final store = await _open();
+      expect(store.dramaSkip(first.id), DramaSkipRange.none);
+
+      const range = DramaSkipRange(introSeconds: 85, outroSeconds: 110);
+      await store.setDramaSkip(first.id, range, source: first.source);
+      await store.setDramaSkip(
+        second.id,
+        const DramaSkipRange(introSeconds: 30),
+        source: second.source,
+      );
+
+      expect(store.dramaSkip(first.id), range);
+      expect(
+        store.dramaSkip(second.id),
+        const DramaSkipRange(introSeconds: 30),
+      );
+
+      final restarted = await restartStore(store);
+      expect(restarted.dramaSkip(first.id), range);
+      expect(
+        restarted.dramaSkip(second.id),
+        const DramaSkipRange(introSeconds: 30),
+      );
+
+      await restarted.setDramaSkip(first.id, DramaSkipRange.none);
+      expect(restarted.dramaSkip(first.id), DramaSkipRange.none);
+      final settings = _read(restarted, 'users/default/settings.json') as Map;
+      final rawSkips = settings['dramaSkips'] as Map;
+      expect(rawSkips.containsKey(first.id), isFalse);
+      expect(rawSkips.containsKey(second.id), isTrue);
+    });
+
+    test('evicts oldest entries beyond max LRU capacity', () async {
+      final store = await _open();
+      final total = dramaSkipMaxEntries + 5;
+      for (var i = 0; i < total; i++) {
+        await store.setDramaSkip(
+          'drama-$i',
+          const DramaSkipRange(introSeconds: 15),
+        );
+      }
+      expect(store.dramaSkip('drama-0'), DramaSkipRange.none);
+      expect(store.dramaSkip('drama-4'), DramaSkipRange.none);
+      expect(
+        store.dramaSkip('drama-5'),
+        const DramaSkipRange(introSeconds: 15),
+      );
+      expect(
+        store.dramaSkip('drama-${total - 1}'),
+        const DramaSkipRange(introSeconds: 15),
+      );
+      final settings = _read(store, 'users/default/settings.json') as Map;
+      expect((settings['dramaSkips'] as Map).length, dramaSkipMaxEntries);
+    });
+
+    test('does not persist drama skip ranges during incognito mode', () async {
+      final store = await _open();
+      await store.setIncognitoBrowse('all');
+      await store.setDramaSkip(
+        first.id,
+        const DramaSkipRange(introSeconds: 45, outroSeconds: 60),
+        source: first.source,
+      );
+      expect(store.dramaSkip(first.id), DramaSkipRange.none);
+      final restarted = await restartStore(store);
+      expect(restarted.dramaSkip(first.id), DramaSkipRange.none);
+    });
+
+    test('exports, validates, restores and keeps legacy backups compatible', () async {
+      final store = await _open();
+      const range = DramaSkipRange(introSeconds: 90, outroSeconds: 120);
+      await store.setDramaSkip(first.id, range);
+
+      final exported = await store.exportBackup();
+      final decoded = jsonDecode(exported) as Map<String, dynamic>;
+      final library =
+          (decoded['libraries'] as Map<String, dynamic>)['default']
+              as Map<String, dynamic>;
+      expect(library['dramaSkips'], {
+        first.id: {'intro': 90, 'outro': 120},
+      });
+
+      await store.setDramaSkip(first.id, DramaSkipRange.none);
+      expect(store.dramaSkip(first.id), DramaSkipRange.none);
+      await store.importBackup(exported);
+      expect(store.dramaSkip(first.id), range);
+
+      final legacy = jsonDecode(exported) as Map<String, dynamic>;
+      ((legacy['libraries'] as Map)['default'] as Map).remove('dramaSkips');
+      await store.importBackup(jsonEncode(legacy));
+      expect(store.dramaSkip(first.id), DramaSkipRange.none);
+
+      final invalidValue = jsonDecode(exported) as Map<String, dynamic>;
+      ((invalidValue['libraries'] as Map)['default'] as Map)['dramaSkips'] = {
+        first.id: {'intro': dramaSkipMaxSeconds + 1, 'outro': 0},
+      };
+      await expectLater(
+        store.importBackup(jsonEncode(invalidValue)),
+        throwsFormatException,
+      );
+
+      final invalidType = jsonDecode(exported) as Map<String, dynamic>;
+      ((invalidType['libraries'] as Map)['default'] as Map)['dramaSkips'] =
+          'not-a-map';
+      await expectLater(
+        store.importBackup(jsonEncode(invalidType)),
+        throwsFormatException,
+      );
+    });
   });
 }

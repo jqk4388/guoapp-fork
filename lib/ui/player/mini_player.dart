@@ -10,12 +10,15 @@ import '../../picture_in_picture.dart';
 import '../../desktop_player_bindings.dart';
 import '../../playback_session.dart';
 import '../../subtitle_overlay.dart';
+import '../theme/motion.dart';
 import '../widgets/contained_slider.dart';
 import '../widgets/focus_ring.dart';
+import '../widgets/motion/motion_widgets.dart';
 import 'playback_handle.dart';
 import 'player_surface.dart';
 import 'player_video.dart';
 import 'player_input.dart';
+import 'window_opacity.dart';
 
 bool playerVisible(AppLifecycleState? state) =>
     state == null ||
@@ -86,7 +89,10 @@ class _MiniWindowViewState extends State<MiniWindowView> {
     session: () => _session,
     scope: PlayerInputScope.mini,
   );
-  bool _hover = false;
+  Timer? _hideTimer;
+  bool _controlsShown = false;
+  bool _opacityOpen = false;
+  bool _draggingOpacity = false;
   double? _seekValue;
   bool _passthrough = PictureInPicture.instance.windowPassthrough;
 
@@ -101,17 +107,45 @@ class _MiniWindowViewState extends State<MiniWindowView> {
 
   @override
   void dispose() {
+    _hideTimer?.cancel();
     PictureInPicture.instance.removeListener(_pipChanged);
     HardwareKeyboard.instance.removeHandler(_key);
     super.dispose();
   }
 
+  void _pointerActivity(PointerEvent event) {
+    if (event.delta != Offset.zero) _showControls();
+  }
+
+  void _showControls() {
+    if (_passthrough) return;
+    if (!_controlsShown) setState(() => _controlsShown = true);
+    _hideTimer?.cancel();
+    if (!_draggingOpacity) {
+      _hideTimer = Timer(const Duration(seconds: 2), _hideControls);
+    }
+  }
+
+  void _hideControls() {
+    _hideTimer?.cancel();
+    if (_draggingOpacity) return;
+    if (_controlsShown || _opacityOpen) {
+      setState(() {
+        _controlsShown = false;
+        _opacityOpen = false;
+      });
+    }
+  }
+
   void _pipChanged() {
     final passthrough = PictureInPicture.instance.windowPassthrough;
     if (passthrough == _passthrough) return;
+    _hideTimer?.cancel();
     setState(() {
       _passthrough = passthrough;
-      _hover = false;
+      _controlsShown = false;
+      _opacityOpen = false;
+      _draggingOpacity = false;
       _seekValue = null;
     });
   }
@@ -150,8 +184,9 @@ class _MiniWindowViewState extends State<MiniWindowView> {
       if (!didPop) widget.onRestore();
     },
     child: MouseRegion(
-      onEnter: _passthrough ? null : (_) => setState(() => _hover = true),
-      onExit: _passthrough ? null : (_) => setState(() => _hover = false),
+      onEnter: _pointerActivity,
+      onHover: _pointerActivity,
+      onExit: (_) => _hideControls(),
       child: ListenableBuilder(
         listenable: _session,
         builder: (context, _) => StreamBuilder<bool>(
@@ -167,6 +202,7 @@ class _MiniWindowViewState extends State<MiniWindowView> {
   Widget _body(BuildContext context, {required bool playing}) {
     return PlayerPointerRegion(
       controller: _inputs,
+      enabled: !_passthrough,
       child: _bodyContent(context, playing: playing),
     );
   }
@@ -174,7 +210,8 @@ class _MiniWindowViewState extends State<MiniWindowView> {
   Widget _bodyContent(BuildContext context, {required bool playing}) {
     final session = _session;
     final visible =
-        !_passthrough && (_hover || session.paused || _seekValue != null);
+        !_passthrough &&
+        (_controlsShown || session.paused || _seekValue != null);
     return Material(
       color: Colors.black,
       child: Stack(
@@ -189,6 +226,7 @@ class _MiniWindowViewState extends State<MiniWindowView> {
           if (!_passthrough)
             GestureDetector(
               behavior: HitTestBehavior.opaque,
+              onTap: _showControls,
               onPanStart: (_) => unawaited(windowManager.startDragging()),
               onDoubleTap: widget.onRestore,
             ),
@@ -205,10 +243,13 @@ class _MiniWindowViewState extends State<MiniWindowView> {
           if (!_passthrough)
             IgnorePointer(
               ignoring: !visible,
-              child: AnimatedOpacity(
-                opacity: visible ? 1 : 0,
-                duration: const Duration(milliseconds: 150),
-                child: _controls(context, playing: playing),
+              child: ExcludeFocus(
+                excluding: !visible,
+                child: AnimatedOpacity(
+                  opacity: visible ? 1 : 0,
+                  duration: Motion.of(context, Motion.short),
+                  child: _controls(context, playing: playing, visible: visible),
+                ),
               ),
             ),
           if (!_passthrough && defaultTargetPlatform == TargetPlatform.windows)
@@ -218,58 +259,144 @@ class _MiniWindowViewState extends State<MiniWindowView> {
     );
   }
 
-  Widget _controls(BuildContext context, {required bool playing}) {
+  Widget _controls(
+    BuildContext context, {
+    required bool playing,
+    required bool visible,
+  }) {
     final session = _session;
-    return Stack(
-      fit: StackFit.expand,
+    final size = MediaQuery.sizeOf(context);
+    final compact = size.height < 140 || size.width < 152;
+    final short = size.height < 104;
+    final hasOpacity = defaultTargetPlatform == TargetPlatform.windows;
+    final windowButton = compact ? 32.0 : 36.0;
+    final showTransport = !_opacityOpen || size.height >= 200;
+    final showProgress = !_opacityOpen || size.height >= 140;
+    final button = compact ? 32.0 : 38.0;
+    final transport = Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        const IgnorePointer(child: ColoredBox(color: Color(0x59000000))),
+        _icon(
+          Icons.skip_previous_rounded,
+          tr('上一集'),
+          session.hasPrevious ? () => unawaited(session.previous()) : null,
+          size: button,
+        ),
+        _icon(
+          playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          playing ? tr('暂停') : tr('播放'),
+          session.ready ? session.togglePlayback : null,
+          size: compact ? 36 : 44,
+          iconSize: compact ? 26 : 30,
+          animated: true,
+        ),
+        _icon(
+          Icons.skip_next_rounded,
+          tr('下一集'),
+          session.hasNext ? () => unawaited(session.next()) : null,
+          size: button,
+        ),
+      ],
+    );
+    return Stack(
+      children: [
         Positioned(
-          top: 4,
-          right: 4,
-          child: Row(
-            children: [
-              _icon(Icons.open_in_full_rounded, tr('还原'), widget.onRestore),
-              _icon(Icons.close_rounded, tr('关闭'), widget.onClose),
-            ],
-          ),
-        ),
-        Center(
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _icon(
-                Icons.skip_previous_rounded,
-                tr('上一集'),
-                session.hasPrevious
-                    ? () => unawaited(session.previous())
-                    : null,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: compact ? 70 : 100,
+          child: const IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Color(0x81000000),
+                    Color(0xB3000000),
+                  ],
+                ),
               ),
-              _icon(
-                playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                playing ? tr('暂停') : tr('播放'),
-                session.ready ? session.togglePlayback : null,
-                size: 48,
-                iconSize: 32,
-              ),
-              _icon(
-                Icons.skip_next_rounded,
-                tr('下一集'),
-                session.hasNext ? () => unawaited(session.next()) : null,
-              ),
-            ],
+            ),
           ),
         ),
         Positioned(
-          left: 4,
-          right: 4,
-          bottom: 2,
-          height: 20,
-          child: PlaybackProgressBuilder(
-            player: session.player,
-            builder: (context) => _progress(context),
+          top: 6,
+          right: 6,
+          child: Material(
+            color: const Color(0x85000000),
+            shape: const StadiumBorder(),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (hasOpacity)
+                  GestureDetector(
+                    onDoubleTap: resetWindowOpacity,
+                    child: _icon(
+                      Icons.opacity_rounded,
+                      tr('窗口不透明度'),
+                      () => setState(() => _opacityOpen = !_opacityOpen),
+                      size: windowButton,
+                      iconSize: 18,
+                    ),
+                  ),
+                _icon(
+                  Icons.open_in_full_rounded,
+                  tr('还原'),
+                  widget.onRestore,
+                  size: windowButton,
+                  iconSize: 18,
+                ),
+                _icon(
+                  Icons.close_rounded,
+                  tr('关闭'),
+                  widget.onClose,
+                  size: windowButton,
+                  iconSize: 20,
+                ),
+              ],
+            ),
           ),
         ),
+        if (showTransport)
+          Positioned(
+            left: 6,
+            right: short ? (hasOpacity ? 108 : 76) : 6,
+            bottom: 26,
+            child: FittedBox(fit: BoxFit.scaleDown, child: transport),
+          ),
+        if (_opacityOpen)
+          Positioned(
+            top: windowButton + 10,
+            right: (size.width - 50).clamp(0.0, 6 + windowButton * 2.5 - 22),
+            bottom: showTransport ? 74 : (showProgress ? 30 : 6),
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: Material(
+                color: const Color(0xE0141414),
+                borderRadius: BorderRadius.circular(12),
+                child: WindowOpacitySlider(
+                  onDragging: (dragging) {
+                    _draggingOpacity = dragging;
+                    _showControls();
+                  },
+                ),
+              ),
+            ),
+          ),
+        if (showProgress)
+          Positioned(
+            left: 6,
+            right: 6,
+            bottom: 6,
+            height: 20,
+            child: PlaybackProgressBuilder(
+              player: session.player,
+              active: visible,
+              builder: (context) => _progress(context),
+            ),
+          ),
       ],
     );
   }
@@ -299,11 +426,16 @@ class _MiniWindowViewState extends State<MiniWindowView> {
           max: max,
           semanticFormatterCallback: (value) =>
               formatClock(Duration(milliseconds: value.round())),
+          onChangeStart: enabled
+              ? (value) => setState(() => _seekValue = value)
+              : null,
           onChanged: enabled
               ? (value) => setState(() => _seekValue = value)
               : null,
           onChangeEnd: (value) {
+            if (_passthrough) return;
             setState(() => _seekValue = null);
+            _showControls();
             if (enabled) {
               unawaited(session.seekTo(Duration(milliseconds: value.round())));
             }
@@ -319,14 +451,24 @@ class _MiniWindowViewState extends State<MiniWindowView> {
     VoidCallback? onPressed, {
     double size = 36,
     double iconSize = 22,
+    bool animated = false,
   }) => IconButton(
-    onPressed: onPressed,
-    icon: Icon(icon),
+    onPressed: onPressed == null
+        ? null
+        : () {
+            _showControls();
+            onPressed();
+          },
+    icon: animated
+        ? ToggleIconSwitcher(child: Icon(icon, key: ValueKey(icon)))
+        : Icon(icon),
     iconSize: iconSize,
     tooltip: label,
     color: Colors.white,
     disabledColor: Colors.white.withValues(alpha: .36),
     style: IconButton.styleFrom(
+      minimumSize: Size.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       fixedSize: Size.square(size),
       padding: EdgeInsets.zero,
     ),

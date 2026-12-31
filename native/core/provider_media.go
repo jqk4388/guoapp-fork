@@ -13,22 +13,25 @@ import (
 )
 
 type ProviderMedia struct {
-	Credentials *MediaCredentials
-	URL         string
-	Referer     string
-	Duration    time.Duration
-	Playlist    string
-	HLSKey      []byte
-	CENCKey     []byte
-	PESKey      []byte
-	DRM         *MediaDRM
-	Subtitles   []MediaSubtitle
-	Quality     int
+	MediaTransform MediaTransform
+	Credentials    *MediaCredentials
+	URL            string
+	Referer        string
+	Duration       time.Duration
+	Playlist       string
+	HLSKey         []byte
+	CENCKey        []byte
+	PESKey         []byte
+	DRM            *MediaDRM
+	Subtitles      []MediaSubtitle
+	Quality        int
 	// Qualities 由站源从主清单（HLS #EXT-X-STREAM-INF / DASH Representation）
 	// 声明可选分辨率高度，供 Dart 清晰度面板与 Android 轨选择使用。
 	// 与 Variants 不同，它不改变播放地址，只是声明同一个清单里的档位。
-	Qualities   []int
-	Variants    []ProviderMedia
+	Qualities []int
+	FileHash  string
+	FileSize  int64
+	Variants  []ProviderMedia
 }
 
 func (d *Downloader) providerBaseURL(source string) string {
@@ -62,9 +65,11 @@ func (d *Downloader) providerURLCandidates(ctx context.Context, raw string) []st
 		return []string{raw}
 	}
 	parsed, _ := url.Parse(raw)
-	d.providerMu.Lock()
-	preferred := d.providerHosts[source]
-	d.providerMu.Unlock()
+	siteKey := d.siteKey(source)
+	if scope, ok := ctx.Value(moduleStateKey{}).(string); ok && scope != siteKey {
+		return []string{raw}
+	}
+	preferred := d.PreferredSite(siteKey)
 	var candidates []string
 	seen := map[string]bool{}
 	add := func(candidate string) {
@@ -111,8 +116,11 @@ func (d *Downloader) finishProviderMedia(ctx context.Context, media ProviderMedi
 		return ProviderMedia{}, fmt.Errorf("%s 未返回有效播放地址，请刷新章节或确认站点访问权限", source)
 	}
 	parsed, _ := url.Parse(media.URL)
-	if strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") {
-		playlist, finalURL, err := d.fetchMediaPlaylist(ctx, media.URL, media.Referer)
+	if media.MediaTransform != (MediaTransform{}) || strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") {
+		if media.MediaTransform != (MediaTransform{}) && media.Credentials != nil {
+			ctx = providerMediaContext(ctx, media.Credentials)
+		}
+		playlist, finalURL, err := d.fetchMediaPlaylist(ctx, media.URL, media.Referer, media.MediaTransform.Playlist)
 		if err != nil {
 			return ProviderMedia{}, fmt.Errorf("获取播放列表失败: %w", err)
 		}
@@ -136,6 +144,8 @@ func (d *Downloader) fetchProviderRequest(ctx context.Context, rawURL, referer s
 	if referer == "" {
 		referer = rawURL
 	}
+	source := ProviderSourceForURL(rawURL)
+	siteKey := d.siteKey(source)
 	candidates := d.providerURLCandidates(ctx, rawURL)
 	var lastErr error
 	tried := 0
@@ -221,13 +231,13 @@ func (d *Downloader) fetchProviderRequest(ctx context.Context, rawURL, referer s
 				}
 				continue
 			}
-			if source := ProviderSourceForURL(rawURL); source != "" {
+			if scope, ok := ctx.Value(moduleStateKey{}).(string); source != "" && (!ok || scope == siteKey) {
 				effectiveURL := req.URL
 				if resp.Request != nil {
 					effectiveURL = resp.Request.URL
 				}
 				d.providerMu.Lock()
-				d.providerHosts[source] = effectiveURL.Scheme + "://" + effectiveURL.Host
+				d.providerHosts[siteKey] = effectiveURL.Scheme + "://" + effectiveURL.Host
 				d.providerMu.Unlock()
 			}
 			rememberPlaybackResponseURL(ctx, rawURL, resp)

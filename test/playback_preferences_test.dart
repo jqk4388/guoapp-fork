@@ -65,24 +65,38 @@ void main() {
     expect(preferences.danmakuColor, 0xFFFFFFFF);
   });
 
-  test('blocked words are trimmed, deduplicated and capped', () {
+  test('blocked words are trimmed and deduplicated without a count cap', () {
     expect(normalizeDanmakuWords(null), isEmpty);
     expect(normalizeDanmakuWords('剧透'), isEmpty);
     expect(normalizeDanmakuWords(const [' 剧透 ', '', '剧透', 12]), ['剧透']);
     expect(normalizeDanmakuWords(const ['SB', 'ｓｂ', '!!']), ['SB']);
 
-    final many = [for (var i = 0; i < danmakuWordLimit + 5; i++) 'w$i'];
-    expect(normalizeDanmakuWords(many), hasLength(danmakuWordLimit));
+    final many = [for (var i = 0; i < 500; i++) 'w$i'];
+    expect(normalizeDanmakuWords(many), many);
 
     final long = 'a' * (danmakuWordLength + 1);
     expect(normalizeDanmakuWords([long]), isEmpty);
   });
 
-  test('invalid speed still rejects the payload', () {
-    expect(
-      () => PlaybackPreferences.fromJson(const {'speed': 1.3}),
-      throwsFormatException,
-    );
+  test('custom speeds round trip in steps of 0.05 and remain selectable', () {
+    for (var step = 10; step <= 60; step++) {
+      final speed = step / 20;
+      final saved = PlaybackPreferences(speed: speed).toJson();
+      expect(PlaybackPreferences.fromJson(saved).speed, speed);
+      expect(
+        playbackSpeedOptions(speed).where((v) => v == speed),
+        hasLength(1),
+      );
+    }
+  });
+
+  test('invalid or off-step speeds still reject the payload', () {
+    for (final speed in [0.45, 1.31, 3.05, double.nan, double.infinity]) {
+      expect(
+        () => PlaybackPreferences.fromJson({'speed': speed}),
+        throwsFormatException,
+      );
+    }
   });
 
   test('video fit defaults to auto and round trips through json', () {

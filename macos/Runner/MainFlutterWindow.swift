@@ -44,6 +44,7 @@ private func toggleHidden() {
   if NSApp.isHidden {
     NSApp.unhide(nil)
     NSApp.activate(ignoringOtherApps: true)
+    deviceChannel?.invokeMethod("bossKeyRestored", arguments: nil)
   } else {
     deviceChannel?.invokeMethod("bossKeyHidden", arguments: nil)
     NSApp.hide(nil)
@@ -87,11 +88,14 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    let networkRegistrar = flutterViewController.registrar(forPlugin: "NetworkChanges")
+    networkRegistrar.publish(NetworkChanges(messenger: networkRegistrar.messenger))
     mediaControls = MediaControls(messenger: flutterViewController.engine.binaryMessenger)
     let channel = FlutterMethodChannel(
       name: "duanju/device", binaryMessenger: flutterViewController.engine.binaryMessenger)
     deviceChannel = channel
     channel.setMethodCallHandler { [weak self] call, result in
+      if AppleDiagnostics.handle(call, result: result, channel: channel) { return }
       if call.method == "windowFrame" {
         guard let window = self, !window.styleMask.contains(.fullScreen),
               !window.isZoomed, !window.isMiniaturized else {

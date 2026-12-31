@@ -295,9 +295,9 @@ func TestCDNTransportFallbackHandlesTLSHandshakeFailures(t *testing.T) {
 	}()
 
 	cases := []struct {
-		name        string
-		hijackAddr  string
-		tlsTimeout  time.Duration
+		name       string
+		hijackAddr string
+		tlsTimeout time.Duration
 	}{
 		{name: "wrong_certificate", hijackAddr: wrongCertServer.Listener.Addr().String()},
 		{name: "non_tls_record_header", hijackAddr: plainHTTPServer.Listener.Addr().String()},
@@ -518,6 +518,14 @@ func TestCDNTransportFallbackSkipsIneligibleRequests(t *testing.T) {
 		request func() *http.Request
 	}{
 		{
+			name: "non_replayable_cover_body",
+			request: func() *http.Request {
+				ctx := context.WithValue(context.Background(), nativeCoverNetworkKey{}, true)
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://log.snssdk.com/cover", io.NopCloser(strings.NewReader("stream")))
+				return req
+			},
+		},
+		{
 			name: "non_replayable_body",
 			request: func() *http.Request {
 				req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://log.snssdk.com/register", io.NopCloser(strings.NewReader("stream")))
@@ -623,7 +631,7 @@ func TestDNSResolverIncludesIPFallbackEndpointsAndRecoversFromSystemDNSFailure(t
 		dohServer.URL + "/resolve",
 	}
 
-	entry, err := testResolver.lookupEntry(context.Background(), "log.snssdk.com", "")
+	entry, _, err := testResolver.lookup(context.Background(), "log.snssdk.com", "", "A", testResolver.generation.Load())
 	if err != nil {
 		t.Fatalf("lookupEntry failed: %v", err)
 	}
@@ -666,7 +674,7 @@ func TestCDNTransportResolvedAttemptsBudgetIgnoresPreTriedIPs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := cdn.roundTripResolved(request, nil, request.URL.Host, []string{"", dnsAlternateSubnet}, preTried, errors.New("initial failed"))
+	response, err := cdn.roundTripResolved(request, nil, request.URL.Host, []string{"", dnsAlternateSubnet}, preTried, errors.New("initial failed"), cdn.resolver.generation.Load())
 	if err != nil {
 		t.Fatalf("roundTripResolved failed: %v", err)
 	}
@@ -674,5 +682,189 @@ func TestCDNTransportResolvedAttemptsBudgetIgnoresPreTriedIPs(t *testing.T) {
 	body, _ := io.ReadAll(response.Body)
 	if string(body) != "budget-ok" {
 		t.Fatalf("body = %q, want %q", string(body), "budget-ok")
+	}
+}
+
+func TestCDNTransportHostnameRetryKeepsProxy(t *testing.T) {
+	const host = "media.example.test"
+	const ip = "192.0.2.4"
+	targets := make(chan string, 4)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			t.Errorf("expected CONNECT, got %s", r.Method)
+		}
+		targets <- r.Host
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	address, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := newCoreTransport(http.ProxyURL(address), false)
+	base.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != address.Host {
+			t.Errorf("unexpected direct connection: %s", addr)
+			return nil, errors.New("direct dial")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	resolver := newDNSResolver(base)
+	resolver.endpoints = nil
+	seedResolverCache(resolver, host, dnsAlternateSubnet, ip)
+	seedResolverCache(resolver, host, "", ip)
+	cdn := newCDNTransport(base, resolver)
+	ctx := context.WithValue(context.Background(), nativeCoverNetworkKey{}, true)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+"/cover", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cdn.RoundTrip(req); err == nil {
+		t.Fatal("unexpected success on failed proxy")
+	}
+	if len(targets) != 3 || <-targets != host+":443" || <-targets != ip+":443" || <-targets != host+":443" {
+		t.Fatal("expected original host, fallback IP, original host via proxy")
+	}
+	cdn.preferred[cdnRouteKey(req, address)] = cdnRoute{address: ip, expires: time.Now().Add(time.Minute)}
+	if _, err := cdn.RoundTrip(req); err == nil {
+		t.Fatal("unexpected proxy success")
+	}
+	if len(targets) != 2 || <-targets != ip+":443" || <-targets != host+":443" {
+		t.Fatal("expected stale IP and original host through proxy")
+	}
+	cdn.CloseIdleConnections()
+}
+
+func TestCDNTransportRetriesOriginalHostAfterFailedAddresses(t *testing.T) {
+	const host = "media.example.test"
+	for _, tc := range []struct {
+		name, method                   string
+		body, cancel, failFinal, cover bool
+		wantCalls                      int32
+	}{
+		{name: "GET recovers", method: http.MethodGet, wantCalls: 2},
+		{name: "CDN HEAD recovers", method: http.MethodHead, cover: true, wantCalls: 2},
+		{name: "no retry loop", method: http.MethodGet, failFinal: true, wantCalls: 2},
+		{name: "cancelled", method: http.MethodGet, cancel: true, wantCalls: 1},
+		{name: "POST", method: http.MethodPost, body: true, wantCalls: 1},
+		{name: "GET with body", method: http.MethodGet, body: true, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx = context.WithValue(ctx, nativeCoverNetworkKey{}, tc.cover)
+			server, pool := newTLSServerForHost(t, host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.TLS.ServerName != host || r.Host != host || r.Header.Get("Range") != "bytes=10-" {
+					t.Error("lost SNI, host or range on retry")
+				}
+				w.WriteHeader(http.StatusPartialContent)
+			}))
+			base := newCoreTransport(nil, false)
+			base.TLSClientConfig.RootCAs = pool
+			var domains, pins atomic.Int32
+			base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address == host+":443" {
+					if domains.Add(1) == 2 && !tc.failFinal {
+						return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+					}
+					return nil, &net.DNSError{Err: "not found", Name: host}
+				}
+				pins.Add(1)
+				if tc.cancel {
+					cancel()
+				}
+				return nil, errors.New("unreachable")
+			}
+			resolver := newDNSResolver(base)
+			resolver.endpoints = nil
+			ctx = withProxySource(ctx, "example")
+			for _, subnet := range []string{"", dnsAlternateSubnet} {
+				resolver.cache[dnsCacheKey(ctx, host, subnet, "A")] = dnsCacheEntry{addresses: []string{"192.0.2.4"}, expires: time.Now().Add(time.Minute)}
+			}
+			cdn := newCDNTransport(base, resolver)
+			var events []diagnosticEvent
+			cdn.record = func(event diagnosticEvent) { events = append(events, event) }
+			var body io.Reader
+			if tc.body {
+				body = strings.NewReader("data")
+			}
+			req, err := http.NewRequestWithContext(ctx, tc.method, "https://"+host+"/item?token=hidden", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", "bytes=10-")
+			resp, err := cdn.RoundTrip(req)
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			if domains.Load() != tc.wantCalls || pins.Load() != 1 {
+				t.Fatalf("domains=%d pins=%d error=%v", domains.Load(), pins.Load(), err)
+			}
+			if tc.wantCalls == 2 {
+				if len(events) != 1 || events[0].Source != "example" || events[0].Event != "network.hostname_retry" || events[0].Host != "" || strings.Contains(events[0].Message, "hidden") {
+					t.Fatalf("unexpected retry diagnostics: %+v", events)
+				}
+			} else if tc.cancel {
+				if len(events) != 0 {
+					t.Fatalf("unexpected events after cancellation: %+v", events)
+				}
+			} else if len(events) != 1 || events[0].Event != "network.fallback" || events[0].Source != "example" || strings.Contains(events[0].Message, "hidden") {
+				t.Fatalf("unexpected fallback diagnostics: %+v", events)
+			}
+			if tc.wantCalls == 2 && !tc.failFinal {
+				if err != nil || resp.StatusCode != http.StatusPartialContent {
+					t.Fatalf("retry failed: %v", err)
+				}
+			} else if err == nil || tc.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestCDNTransportResolvedIncludesDoHFailureReason(t *testing.T) {
+	const targetHost = "log.snssdk.com"
+	base := newCoreTransport(nil, false)
+	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, errors.New("connect: permission denied")
+	}
+
+	resolver := newDNSResolver(base)
+	resolver.endpoints = []string{"https://223.5.5.5/resolve"}
+	cdn := newCDNTransport(base, resolver)
+
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://"+targetHost+"/service/2/device_register/", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialErr := &net.DNSError{Err: "no such host", Name: targetHost, IsNotFound: true}
+	_, err = cdn.roundTripResolved(request, nil, request.URL.Host, []string{"", dnsAlternateSubnet}, map[string]bool{}, initialErr, cdn.resolver.generation.Load())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "备用 DNS 查询失败") || !strings.Contains(msg, "permission denied") || !strings.Contains(msg, "no such host") {
+		t.Fatalf("error = %q, want DoH failure cause and initial error", msg)
+	}
+}
+
+func TestCDNTransportResolvedNoUntriedAddressesKeepsDistinctMessage(t *testing.T) {
+	const targetHost = "log.snssdk.com"
+	base := newCoreTransport(nil, false)
+	resolver := newDNSResolver(base)
+	resolver.endpoints = nil
+	seedResolverCache(resolver, targetHost, "", "117.33.188.99")
+	cdn := newCDNTransport(base, resolver)
+
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://"+targetHost+"/service/2/device_register/", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cdn.roundTripResolved(request, nil, request.URL.Host, []string{"", dnsAlternateSubnet}, map[string]bool{"117.33.188.99": true}, errors.New("dial failed"), cdn.resolver.generation.Load())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "备用 DNS 没有查到可再尝试的地址") {
+		t.Fatalf("error = %q, want no-untried-address message", err.Error())
 	}
 }
