@@ -28,7 +28,9 @@ const danmakuMaxDurationMs = 24 * 60 * minuteMs;
 const defaultMaxPages = 50;
 const deviceRotations = 3;
 const registerPauseMs = 10 * minuteMs;
+const helperRotatePauseMs = 5 * minuteMs;
 const appRequestTimeoutMs = 20 * secondMs;
+const playbackTimeoutMs = 45 * secondMs;
 const searchTimeoutMs = 40 * secondMs;
 const searchPageTimeoutMs = 12 * secondMs;
 const searchSeasonTimeoutMs = 25 * secondMs;
@@ -48,6 +50,7 @@ const audioSearchSize = 10;
 const doubleColumnShowType = "506";
 const searchSeriesTab = "29";
 const audioSearchTab = "2";
+const novelSearchTab = "1";
 const tagPanelCategory = "5000";
 
 const paths = {
@@ -100,6 +103,10 @@ function failure(text, flags) {
 
 function message(error) {
   return error !== null && typeof error === "object" && error.message !== undefined ? String(error.message) : String(error);
+}
+
+function hasErrorFlag(error, flag) {
+  return error !== null && typeof error === "object" && error[flag] === true;
 }
 
 function joinErrors(...errors) {
@@ -1595,7 +1602,7 @@ function appRequest(method, path, extra, payload, options) {
     }
     const code = firstNonEmpty(mapString(result, "code", "Code", "status_code"), mapString(nested(result, "BaseResp"), "StatusCode"));
     if (code !== "" && code !== "0") {
-      throw new Error("红果 App 接口暂不可用（" + truncate(code, 20) + "）");
+      throw failure("红果 App 接口暂不可用（" + truncate(code, 20) + "）", { apiCode: code });
     }
     return result;
   }
@@ -2211,6 +2218,11 @@ function webChapters(sourceId) {
   return { title, chapters };
 }
 
+function seriesUnavailable(appError, webError) {
+  return appError !== null && typeof appError === "object" && appError.apiCode === "101001"
+    && message(webError).includes("HTTP 404");
+}
+
 function detail(sourceId) {
   if (sourceId.startsWith(bookPrefix)) {
     return audioDetail(sourceId.slice(bookPrefix.length));
@@ -2232,6 +2244,9 @@ function detail(sourceId) {
       title = web.title;
       chapters = web.chapters;
     } catch (webError) {
+      if (seriesUnavailable(appError, webError)) {
+        throw failure("剧集已下架或不存在", { sourceUnavailable: true });
+      }
       throw new Error("App 详情失败: " + message(appError) + "；网页详情失败: " + message(webError));
     }
   }
@@ -2255,41 +2270,63 @@ function resolveMedia(task) {
 }
 
 function resolveVideoMedia(task) {
-  const [source, seriesId] = splitDramaId(task.dramaId);
-  if (source !== host.source || seriesId === "") {
-    throw new Error("红果章节缺少剧 ID，请刷新剧库后重新加入队列");
-  }
   const videoId = task.chapter.videoUrl.slice(cencScheme.length);
-  if (!numericId(videoId) || !numericId(seriesId)) {
+  if (!numericId(videoId)) {
     throw new Error("红果章节 ID 无效，请重新获取章节");
   }
-  let nativeError;
   try {
     return appMedia(videoId);
   } catch (error) {
-    nativeError = error;
+    throw new Error("红果 App 取流失败：" + message(error));
   }
-  try {
-    return webMedia(seriesId, videoId);
-  } catch (pageError) {
-    throw new Error("红果 App 取流失败：" + message(nativeError) + "；网页取流失败：" + message(pageError));
+}
+
+function createPlaybackBudget() {
+  return {
+    deadline: Date.now() + playbackTimeoutMs,
+    fallbacks: new Map(),
+  };
+}
+
+function combineMediaErrors(playerError, tabError) {
+  const playerDashOnly = hasErrorFlag(playerError, "dashOnly");
+  const tabDashOnly = hasErrorFlag(tabError, "dashOnly");
+  if ((playerDashOnly || tabDashOnly)
+    && (playerDashOnly || hasErrorFlag(playerError, "missingEpisode"))
+    && (tabDashOnly || hasErrorFlag(tabError, "missingEpisode"))) {
+    return playerDashOnly ? playerError : tabError;
   }
+  const playerText = message(playerError);
+  const tabText = message(tabError);
+  const text = playerText === tabText
+    ? playerText
+    : "video_model 接口：" + playerText + "；video_tab 接口：" + tabText;
+  const playerNoCompatible = hasErrorFlag(playerError, "noCompatibleMedia");
+  const tabNoCompatible = hasErrorFlag(tabError, "noCompatibleMedia");
+  const noCompatibleMedia = (playerNoCompatible || tabNoCompatible)
+    && (playerNoCompatible || hasErrorFlag(playerError, "missingEpisode"))
+    && (tabNoCompatible || hasErrorFlag(tabError, "missingEpisode"));
+  return failure(text, { noCompatibleMedia });
 }
 
 function appMedia(videoId) {
   if (!numericId(videoId)) {
     throw new Error("红果视频 ID 无效");
   }
+  const budget = createPlaybackBudget();
   let lastError;
   for (const helper of [false, true]) {
     try {
-      return fetchAppMedia(videoId, helper);
+      return fetchAppMedia(videoId, helper, budget);
     } catch (error) {
-      if (!error.noCompatibleMedia) {
+      if (!hasErrorFlag(error, "noCompatibleMedia") || hasErrorFlag(error, "dashOnly") || remainingMs(budget.deadline) <= 0) {
         throw error;
       }
       lastError = error;
     }
+  }
+  if (remainingMs(budget.deadline) <= 0 || host.cacheGet("helperRotatePause") !== null) {
+    throw lastError;
   }
   const [rejected] = deviceOf(currentState(), true);
   try {
@@ -2297,44 +2334,46 @@ function appMedia(videoId) {
   } catch (rotateError) {
     throw new Error(message(lastError) + "；更换辅助设备也没有成功：" + message(rotateError));
   }
-  return fetchAppMedia(videoId, true);
+  host.cacheSet("helperRotatePause", "1", helperRotatePauseMs);
+  if (remainingMs(budget.deadline) <= 0) {
+    throw lastError;
+  }
+  return fetchAppMedia(videoId, true, budget);
 }
 
-function fetchAppMedia(videoId, helper) {
-  let tabError;
+function fetchAppMedia(videoId, helper, budget) {
+  budget = budget || createPlaybackBudget();
+  let playerError;
   try {
-    return fetchTabMedia(videoId, helper);
+    return fetchPlayerMedia(videoId, helper, budget);
   } catch (error) {
-    if (error.noCompatibleMedia) {
+    if (remainingMs(budget.deadline) <= 0) {
       throw error;
     }
-    tabError = error;
+    playerError = error;
   }
   try {
-    return fetchPlayerMedia(videoId, helper);
+    return fetchTabMedia(videoId, helper, budget);
   } catch (error) {
-    if (error.noCompatibleMedia) {
-      throw error;
-    }
-    throw new Error(message(tabError) + "；播放器接口：" + message(error));
+    throw combineMediaErrors(playerError, error);
   }
 }
 
-function fetchTabMedia(videoId, helper) {
+function fetchTabMedia(videoId, helper, budget) {
   const query = {
     video_id: videoId, video_id_type: "0", device_level: "1", need_all_video_definition: "1", need_mp4_align: "0",
     use_os_player: "0", video_platform: "1024", source: "0", from_video_id: "",
   };
-  const result = appRequest("GET", paths.videoTab, query, null, { helper });
+  const result = appRequest("GET", paths.videoTab, query, null, { helper, deadline: budget ? budget.deadline : undefined });
   const root = nested(result, "data");
   const data = nested(nested(root, "video_model_data"), videoId);
   if (isEmptyRecord(data)) {
-    throw new Error("红果 App 未返回所请求的分集播放信息");
+    throw failure("红果 App 未返回所请求的分集播放信息", { missingEpisode: true });
   }
-  return mediaFromModel(appVideoModel(data));
+  return mediaFromModel(appVideoModel(data), budget);
 }
 
-function fetchPlayerMedia(videoId, helper) {
+function fetchPlayerMedia(videoId, helper, budget) {
   const payload = {
     biz_param: {
       detail_page_version: 0, device_level: 1, disable_digg_stat: false, disable_video_relate_book: false,
@@ -2342,13 +2381,13 @@ function fetchPlayerMedia(videoId, helper) {
     },
     mixed_video_id_map: { "1004": [videoId] }, dr_scene: "player",
   };
-  const result = appRequest("POST", paths.videoModel, null, payload, { helper });
+  const result = appRequest("POST", paths.videoModel, null, payload, { helper, deadline: budget ? budget.deadline : undefined });
   const entries = nested(result, "data");
   const data = nested(isRecord(entries["1004"]) ? entries["1004"] : entries, videoId);
   if (isEmptyRecord(data)) {
-    throw new Error("红果 App 未返回所请求的分集播放信息");
+    throw failure("红果 App 未返回所请求的分集播放信息", { missingEpisode: true });
   }
-  return mediaFromModel(appVideoModel(data));
+  return mediaFromModel(appVideoModel(data), budget);
 }
 
 function modelVariants(model) {
@@ -2414,21 +2453,28 @@ function mergeMediaVariants(primary, supplement) {
   return Object.assign({}, combined[0], { variants: combined });
 }
 
-function mediaFromModel(model) {
+function mediaFromModel(model, budget) {
   let primary;
   try {
     primary = selectAppMedia(model);
   } catch (error) {
-    if (!error.noCompatibleMedia) {
+    if (!hasErrorFlag(error, "noCompatibleMedia")) {
       throw error;
     }
-    return fallbackMedia(model, error);
+    if (!hasErrorFlag(error, "dashOnly")) {
+      return fallbackMedia(model, error, budget);
+    }
+    try {
+      return fallbackMedia(model, error, budget);
+    } catch (fallbackError) {
+      throw error;
+    }
   }
   if (!hasMissingUnsupportedQuality(model, primary)) {
     return primary;
   }
   try {
-    return mergeMediaVariants(primary, fallbackMedia(model, new Error("红果部分清晰度为不支持的编码")));
+    return mergeMediaVariants(primary, fallbackMedia(model, new Error("红果部分清晰度为不支持的编码"), budget));
   } catch (error) {
     return primary;
   }
@@ -2503,6 +2549,9 @@ function selectAppMedia(model) {
     throw new Error("红果 App 媒体密钥不可用: " + message(keyError));
   }
   const noMedia = (detail) => failure("红果 App 未返回兼容的媒体：" + detail, { noCompatibleMedia: true });
+  if (variants.length === 0 && anyList(nested(model, "dynamic_video").dynamic_video_list).length > 0) {
+    throw failure("这部剧只提供音视频分离的 DASH 线路，暂不支持播放", { noCompatibleMedia: true, dashOnly: true });
+  }
   if (variants.length === 0) {
     throw noMedia("没有返回任何线路");
   }
@@ -2620,19 +2669,61 @@ function fallbackVariants(data) {
   return variants;
 }
 
-function fetchFallbackPlay(endpoint, codecType) {
+function fallbackAddress(endpoint, codecType) {
   const pattern = /([?&])codec_type=[^&]*/;
-  const address = pattern.test(endpoint)
+  return pattern.test(endpoint)
     ? endpoint.replace(pattern, "$1codec_type=" + codecType)
     : endpoint + (endpoint.includes("?") ? "&" : "?") + "codec_type=" + codecType;
+}
+
+function fallbackKey(endpoint) {
+  const hashIndex = endpoint.indexOf("#");
+  const clean = hashIndex < 0 ? endpoint : endpoint.slice(0, hashIndex);
+  const queryIndex = clean.indexOf("?");
+  if (queryIndex < 0) {
+    return clean;
+  }
+  const base = clean.slice(0, queryIndex);
+  const ignored = new Set(["codec_type", "t", "ts", "s", "sign", "signature", "expire", "expires", "nonce", "rand"]);
+  const kept = clean.slice(queryIndex + 1).split("&").filter((part) => {
+    if (part === "") {
+      return false;
+    }
+    const separator = part.indexOf("=");
+    const rawKey = separator < 0 ? part : part.slice(0, separator);
+    const key = decodeQueryComponent(rawKey);
+    return !ignored.has((key === null ? rawKey : key).toLowerCase());
+  }).sort();
+  return kept.length === 0 ? base : base + "?" + kept.join("&");
+}
+
+function fallbackDetail(error) {
+  let detail = message(error);
+  if (detail.startsWith("红果 App 未返回兼容的媒体：")) {
+    detail = detail.slice("红果 App 未返回兼容的媒体：".length);
+  } else if (detail.startsWith("红果备用线路")) {
+    detail = detail.slice("红果备用线路".length).trim();
+  }
+  return detail;
+}
+
+function fetchFallbackPlay(endpoint, codecType, deadline) {
+  const timeout = Math.min(appRequestTimeoutMs, remainingMs(deadline));
+  if (timeout <= 0) {
+    throw timeoutError();
+  }
+  const address = fallbackAddress(endpoint, codecType);
   let response;
   try {
     response = host.fetch({
-      method: "GET", url: address, limit: responseLimit, timeoutMs: appRequestTimeoutMs,
+      method: "GET", url: address, limit: responseLimit, timeoutMs: timeout,
       followRedirects: true, anyStatus: true,
       headers: { "User-Agent": playbackUserAgent, Accept: "application/json" },
     });
   } catch (error) {
+    if (hasErrorFlag(error, "backoff")) {
+      throw error;
+    }
     throw new Error("红果备用线路请求失败：" + message(error));
   }
   if (response.status !== 200) {
@@ -2651,44 +2742,39 @@ function fetchFallbackPlay(endpoint, codecType) {
   return data;
 }
 
-function fallbackMedia(model, original) {
+function fallbackMedia(model, original, budget) {
   const endpoint = mapString(nested(model, "fallback_api"), "fallback_api");
   if (endpoint === "") {
     throw original;
   }
+  const deadline = budget ? budget.deadline : undefined;
+  const fallbacks = budget ? budget.fallbacks : null;
+  const key = fallbacks ? fallbackKey(endpoint) : "";
+  if (fallbacks && fallbacks.has(key)) {
+    const cached = fallbacks.get(key);
+    throw failure(message(original) + "；备用线路：" + fallbackDetail(cached.error), {
+      noCompatibleMedia: cached.noCompatibleMedia,
+    });
+  }
   let lastError = null;
   for (const codecType of fallbackCodecTypes) {
     try {
-      const data = fetchFallbackPlay(endpoint, codecType);
+      const data = fetchFallbackPlay(endpoint, codecType, deadline);
       return selectAppMedia({ video_list: fallbackVariants(data), video_duration: mapString(data, "video_duration") });
     } catch (error) {
-      if (!error.noCompatibleMedia) {
-        throw new Error(message(original) + "；备用线路：" + message(error));
+      if (!hasErrorFlag(error, "noCompatibleMedia")) {
+        if (fallbacks && !hasErrorFlag(error, "timeout")) {
+          fallbacks.set(key, { error, noCompatibleMedia: false });
+        }
+        throw new Error(message(original) + "；备用线路：" + fallbackDetail(error));
       }
       lastError = error;
     }
   }
-  throw failure(message(original) + "；备用线路：" + message(lastError), { noCompatibleMedia: true });
-}
-
-function webMedia(seriesId, videoId) {
-  const body = fetchSiteText(siteBaseUrl + "/player/" + encodeURIComponent(seriesId) + "/" + encodeURIComponent(videoId));
-  const page = routerLoaderMap(parseRouterData(body), "player_", "player_page");
-  if (mapString(page, "vid") !== videoId || mapString(page, "series_id") !== seriesId) {
-    throw new Error("红果未返回所请求的剧集，可能仅允许网页试看；请在站点确认该集的访问权限");
+  if (fallbacks) {
+    fallbacks.set(key, { error: lastError, noCompatibleMedia: true });
   }
-  const info = nested(page, "video_player_info");
-  const addresses = mediaAddresses(info);
-  if (addresses.length === 0) {
-    throw new Error("红果该集未提供公开播放地址，可能需要登录或 App 授权；不会将试看集冒充该集下载");
-  }
-  const duration = parseNumber(mapString(info, "duration"));
-  const durationMs = Number.isFinite(duration) ? Math.trunc(duration * secondMs) : 0;
-  const referer = siteBaseUrl + "/";
-  return {
-    url: addresses[0], referer, durationMs,
-    variants: addresses.map((address) => ({ url: address, referer, durationMs })),
-  };
+  throw failure(message(original) + "；备用线路：" + fallbackDetail(lastError), { noCompatibleMedia: true });
 }
 
 function fetchSuggestionRecords(query, count, deadline) {
@@ -3090,15 +3176,30 @@ function searchVideo(page, keyword) {
   return entry;
 }
 
-function search(page, query) {
+function search(page, query, category) {
   page = Math.max(page, 1);
+  const selected = typeof category === "string" ? category.trim() : "";
+  if (selected === "listen") {
+    const audio = searchAudio(page, query, Date.now() + audioSearchTimeoutMs, audioSearchTab, "听书");
+    return { items: audio.items, hasMore: audio.hasMore, warning: "" };
+  }
+  if (selected === "novel") {
+    const novel = searchAudio(page, query, Date.now() + audioSearchTimeoutMs, novelSearchTab, "小说");
+    return { items: novel.items, hasMore: novel.hasMore, warning: "" };
+  }
   const keyword = searchKeyword(query);
-  let audio = null;
-  let audioError = null;
-  try {
-    audio = searchAudio(page, query, Date.now() + audioSearchTimeoutMs);
-  } catch (error) {
-    audioError = error;
+  if (selected === "short_play") {
+    const video = searchVideo(page, keyword);
+    return { items: video.items, hasMore: video.hasMore, warning: video.warning };
+  }
+  const phaseKey = "searchAudioPhase:" + keyword;
+  if (page === 1) {
+    host.cacheSet(phaseKey, null, 0);
+  }
+  const phase = page > 1 ? cacheRead(phaseKey) : null;
+  if (phase !== null && page > phase.videoEnd) {
+    const audio = searchAudio(page - phase.videoEnd + 1, query, Date.now() + audioSearchTimeoutMs);
+    return { items: audio.items, hasMore: audio.hasMore, warning: "" };
   }
   let video = null;
   let videoError = null;
@@ -3107,8 +3208,24 @@ function search(page, query) {
   } catch (error) {
     videoError = error;
   }
+  if (video !== null && video.hasMore) {
+    return { items: video.items, hasMore: true, warning: video.warning };
+  }
+  if (video === null && page > 1) {
+    throw videoError;
+  }
+  let audio = null;
+  let audioError = null;
+  try {
+    audio = searchAudio(1, query, Date.now() + audioSearchTimeoutMs);
+  } catch (error) {
+    audioError = error;
+  }
   if (video === null && audio === null) {
     throw videoError;
+  }
+  if (video !== null && audio !== null) {
+    cacheWrite(phaseKey, { videoEnd: page }, 30 * minuteMs);
   }
   const warnings = [];
   if (video !== null && video.warning !== "") {
@@ -3122,7 +3239,7 @@ function search(page, query) {
   }
   return {
     items: (video === null ? [] : video.items).concat(audio === null ? [] : audio.items),
-    hasMore: (video !== null && video.hasMore) || (audio !== null && audio.hasMore),
+    hasMore: audio !== null && audio.hasMore,
     warning: warnings.join("；"),
   };
 }
@@ -3584,6 +3701,7 @@ function parseDanmaku(result, videoId, start, duration) {
 function devices(register) {
   if (register) {
     host.cacheSet("registerPause", null, 0);
+    host.cacheSet("helperRotatePause", null, 0);
     for (const helper of [false, true]) {
       ensureDevice(helper, "");
     }
@@ -4268,12 +4386,15 @@ function audioCatalogPage(page, category) {
   return { items, hasMore: items.length > 0 && page < 200 };
 }
 
-function searchAudio(page, query, deadline) {
+function searchAudio(page, query, deadline, tabType, categoryLabel) {
+  const tabKey = tabType || audioSearchTab;
+  const label = categoryLabel || "听书";
+  const cacheKey = "audioSearchId:" + tabKey + ":" + query;
   const offset = String((page - 1) * audioSearchSize);
-  const extra = { query, offset, count: String(audioSearchSize), tab_type: audioSearchTab };
+  const extra = { query, offset, count: String(audioSearchSize), tab_type: tabKey };
   if (page > 1) {
     extra.passback = offset;
-    const searchId = host.cacheGet("audioSearchId:" + query);
+    const searchId = host.cacheGet(cacheKey);
     if (searchId !== null) {
       extra.search_id = searchId;
     }
@@ -4281,22 +4402,22 @@ function searchAudio(page, query, deadline) {
   const result = appRequest("GET", paths.audioSearch, extra, null, { deadline });
   let tab = null;
   for (const item of anyList(result.search_tabs)) {
-    if (mapString(item, "tab_type") === audioSearchTab) {
+    if (mapString(item, "tab_type") === tabKey) {
       tab = item;
     }
   }
   if (tab === null) {
-    throw new Error("红果听书搜索未返回有效结果");
+    throw new Error("红果" + label + "搜索未返回有效结果");
   }
   const searchId = mapString(tab, "search_id");
   if (page === 1 && searchId !== "") {
-    host.cacheSet("audioSearchId:" + query, searchId, 30 * minuteMs);
+    host.cacheSet(cacheKey, searchId, 30 * minuteMs);
   }
   const items = [];
   const seen = new Set();
   for (const cell of anyList(tab.data)) {
     for (const book of anyList(isRecord(cell) ? cell.book_data : null)) {
-      const drama = audioDrama(book, "听书");
+      const drama = audioDrama(book, label);
       if (drama !== null && !seen.has(drama.sourceId)) {
         seen.add(drama.sourceId);
         items.push(drama);

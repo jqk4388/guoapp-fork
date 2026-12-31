@@ -1,7 +1,7 @@
 {
   "id": "hongguo",
   "name": "红果",
-  "version": "1.0.9",
+  "version": "1.0.13",
   "description": "短剧 · 漫剧 · AI 剧 · 听书",
   "runtime": "js",
   "api": 1,
@@ -29,6 +29,11 @@
   "aliases": ["hongguoduanju.com", "www.hongguoduanju.com"],
   "baseUrl": "https://hongguoduanju.com",
   "continuousFeed": true,
+  "searchCategories": [
+    { "id": "short_play", "name": "短剧" },
+    { "id": "listen", "name": "听书" },
+    { "id": "novel", "name": "小说" }
+  ],
   "rankings": [
     { "id": "hongguo-hot", "name": "总热播榜", "description": "红果观看、互动等综合热度；每日更新。" },
     { "id": "hongguo-real", "name": "真人剧榜", "description": "红果真人剧热播榜；每日更新。" },
