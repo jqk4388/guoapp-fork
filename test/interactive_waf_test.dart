@@ -25,7 +25,7 @@ void main() {
     final cases = <String>[
       '新片场 详情页未包含作品数据',
       marker,
-      marker + '{',
+      '$marker{',
       marker +
           jsonEncode({
             'url': 'https://example.com/a13907746',
