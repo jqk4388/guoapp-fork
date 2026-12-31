@@ -633,15 +633,18 @@ const englishTexts = <String, String>{
   '仓库已停用或移除': 'Repository disabled or removed',
   '仓库已停用，点击切换或添加': 'Disabled. Select or add a repository',
   '仓库里没有兼容的模块。': 'No compatible modules in this repository.',
-  '修改地址不会更改已安装模块的更新来源。': 'Editing the URL will not change the update source of installed modules.',
+  '修改地址不会更改已安装模块的更新来源。':
+      'Editing the URL will not change the update source of installed modules.',
   '切换或添加仓库': 'Select or add a repository',
   '原来源': 'Previous source',
   '启用仓库': 'Enable repository',
   '备份模块来源无效': 'Invalid module source in backup',
   '安装全部未安装站源': 'Install all missing sources',
   '已停用 · {0}': 'Disabled · {0}',
-  '已安装相同 ID 的模块，更新来源不同。': 'A module with this ID is installed from another source.',
-  '已安装的模块会保留，停止检查这个仓库的更新。': 'Installed modules will be kept. Updates from this repository will stop.',
+  '已安装相同 ID 的模块，更新来源不同。':
+      'A module with this ID is installed from another source.',
+  '已安装的模块会保留，停止检查这个仓库的更新。':
+      'Installed modules will be kept. Updates from this repository will stop.',
   '已添加这个仓库地址': 'This repository URL has already been added',
   '当前仓库列出 {0} 个模块，{1} 个未安装': '{0} modules listed, {1} not installed',
   '所选仓库未订阅': 'Not subscribed to the selected repository',
@@ -652,7 +655,8 @@ const englishTexts = <String, String>{
   '最多可订阅 {0} 个仓库': 'You can subscribe to up to {0} repositories',
   '未找到原仓库，请手动安装：{0}': 'Original repository unavailable. Install manually: {0}',
   '未绑定仓库': 'No linked repository',
-  '本机订阅保留，新增仓库需另行确认后才会访问。': 'Local subscriptions are kept. New repositories are contacted only after you confirm.',
+  '本机订阅保留，新增仓库需另行确认后才会访问。':
+      'Local subscriptions are kept. New repositories are contacted only after you confirm.',
   '模块信息已变化，请刷新后重试': 'Module details changed. Refresh and try again.',
   '添加仓库': 'Add repository',
   '添加备份中的仓库？': 'Add repositories from the backup?',
@@ -660,10 +664,13 @@ const englishTexts = <String, String>{
   '移除 {0}？': 'Remove {0}?',
   '索引地址': 'Index URL',
   '编辑仓库': 'Edit repository',
-  '请填写不含账号、密码或片段的 HTTPS 索引地址': 'Enter an HTTPS index URL without credentials or a fragment',
+  '请填写不含账号、密码或片段的 HTTPS 索引地址':
+      'Enter an HTTPS index URL without credentials or a fragment',
   '跳过': 'Skip',
-  '输入可信仓库的 index.json 地址，即可浏览并安装模块。': 'Enter the index.json URL of a trusted repository to browse and install modules.',
-  '仅添加信任的仓库。仓库提供的模块会在应用内运行。': 'Only add repositories you trust. Their modules run in the app.',
+  '输入可信仓库的 index.json 地址，即可浏览并安装模块。':
+      'Enter the index.json URL of a trusted repository to browse and install modules.',
+  '仅添加信任的仓库。仓库提供的模块会在应用内运行。':
+      'Only add repositories you trust. Their modules run in the app.',
   '内置': 'Built-in',
   '手动': 'Manual',
   '{0} 已安装': '{0} installed',
@@ -790,7 +797,8 @@ const englishTexts = <String, String>{
   '右对齐': 'Right align',
   '上移 {0}%': 'Moved up {0}%',
   '字号、字体、颜色、阴影与位置': 'Font size, font, color, shadow and position',
-  '这是字幕预览，样式会同步到播放画面': 'This is a subtitle preview; style will sync to the playback screen',
+  '这是字幕预览，样式会同步到播放画面':
+      'This is a subtitle preview; style will sync to the playback screen',
   '字幕底色的深浅，0 为透明': 'Subtitle background opacity, 0 is transparent',
   '距底部': 'Distance from bottom',
   '数值越大字幕越靠上': 'Larger value moves subtitles higher',
@@ -1657,4 +1665,52 @@ const englishTexts = <String, String>{
   '备份顶栏设置无效': 'Invalid top bar settings in backup',
   '展开': 'Expand',
   '收起': 'Collapse',
+  '当前版本不支持扫码登录此站源':
+      'This version does not support QR code login for this source',
+  '需要完成滑块验证才能加载作品详情':
+      'Complete the slider verification to load the title details',
+  '已取消滑块验证，可重新进入详情重试':
+      'Slider verification canceled. Reopen the details to try again',
+  '安全验证未返回有效凭据，请重试':
+      'Security verification did not return valid credentials. Please try again',
+  '安全验证已完成，但作品详情仍未解锁，请稍后重试':
+      'Security verification completed, but the title details are still locked. Please try again later',
+  '解码后投屏目前仅支持 Android':
+      'Casting after decoding is only supported on Android for now',
+  '无法启动解码后导出，请先在本机播放该集':
+      'Unable to start decoding export. Play this episode on this device first',
+  '第 {0} 集仍是加密文件，请先解密后再导出':
+      'Episode {0} is still encrypted. Decrypt it before exporting',
+  '外挂字幕 {0}': 'External subtitle {0}',
+  '内嵌字幕 {0}': 'Embedded subtitle {0}',
+  '复制链接': 'Copy link',
+  '已开始解码录制（含音频），请在本机以 1x 播完这一集后再回来投屏':
+      'Decoding recording started (with audio). Finish playing this episode at 1x on this device, then come back to cast',
+  '已开始解码录制（仅视频，未获录音授权），请播完这一集后再回来投屏':
+      'Decoding recording started (video only, audio capture not authorized). Finish playing this episode, then come back to cast',
+  '该片源受 Widevine L1 保护，密钥不出 TEE，密文流无法直接投屏。可先在本机解码录制成本地明文，再投屏。':
+      'This source is protected by Widevine L1 and its keys never leave the TEE, so the encrypted stream cannot be cast directly. Decode and record it locally into a plain file on this device first, then cast.',
+  '正在启动解码录制…': 'Starting decoded recording…',
+  '解码后投屏': 'Cast after decoding',
+  '字幕 · {0}': 'Subtitles · {0}',
+  '字幕切换失败，请重试': 'Failed to switch subtitles. Please try again',
+  '当前片源没有可用字幕': 'No subtitles available for this source',
+  '倍速、清晰度、解码与手势': 'Playback speed, quality, decoding and gestures',
+  '字号、颜色、显示区域与屏蔽词': 'Font size, colors, display area and blocked words',
+  '老板键、播放器键位与鼠标控制': 'Boss key, player keys and mouse controls',
+  '默认和硬解直通支持画中画，遇到播放问题可切换兼容模式。下次打开视频时生效':
+      'Default and passthrough hardware decoding support picture-in-picture. Switch to compatible mode if playback has issues. Takes effect next time you open a video',
+  '硬解失败会自动回退系统软解，画面异常时可手动切换软解。下次打开视频时生效':
+      'Hardware decoding falls back to system software decoding automatically; switch to software decoding manually if the picture looks wrong. Takes effect next time you open a video',
+  '电视端使用内置 mpv 播放；有声音没画面或卡顿时可切换解码方式，下次打开视频时生效':
+      'TV playback uses built-in mpv; switch decoding mode if you get audio without video or stuttering. Takes effect next time you open a video',
+  '有声音没画面或卡顿时可换兼容方式，下次打开视频时生效':
+      'Switch to a compatible mode if you get audio without video or stuttering. Takes effect next time you open a video',
+  '二维码图片加载失败，请刷新重试': 'Failed to load the QR code image. Refresh and try again',
+  '使用微信扫一扫，扫描二维码登录': 'Scan the QR code with WeChat to log in',
+  '验证码：{0}': 'Verification code: {0}',
+  '刷新二维码': 'Refresh QR code',
+  '相对默认字号的比例': 'Scale relative to the default font size',
+  '描边越粗字越突出': 'Thicker outlines make text stand out more',
+  '阴影越浓字越清晰': 'Stronger shadows make text clearer',
 };

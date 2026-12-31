@@ -38,27 +38,39 @@ class PlaybackLoader {
     int quality = 0,
     bool localOnly = false,
     bool online = false,
-  }) => _load(() async {
-    if (online) {
-      return repository.resolveOnline(
-        drama,
-        await _verified(episode),
-        quality: quality,
-      );
+  }) {
+    final raw = episode.raw;
+    final videoUrl = raw['videoUrl'];
+    final needsVerify =
+        videoUrl is String &&
+        videoUrl.startsWith(WebVerify.marker) &&
+        videoUrl.length > WebVerify.marker.length;
+    if (!needsVerify) {
+      return _load(() {
+        if (online) {
+          return repository.resolveOnline(drama, episode, quality: quality);
+        }
+        if (localOnly) return _local(drama, episode);
+        return repository.resolve(drama, episode, quality: quality);
+      });
     }
-    if (localOnly) {
-      final plan = await repository.localPlayback(drama, episode);
-      if (plan == null || !plan.local) {
-        throw AppFailure(tr('本地视频不可用，请重新下载或选择在线播放。'), code: 'local_media');
+    return _load(() async {
+      final verified = await _verified(episode);
+      if (online) {
+        return repository.resolveOnline(drama, verified, quality: quality);
       }
-      return plan;
+      if (localOnly) return _local(drama, verified);
+      return repository.resolve(drama, verified, quality: quality);
+    });
+  }
+
+  Future<PlaybackPlan> _local(Drama drama, Episode episode) async {
+    final plan = await repository.localPlayback(drama, episode);
+    if (plan == null || !plan.local) {
+      throw AppFailure(tr('本地视频不可用，请重新下载或选择在线播放。'), code: 'local_media');
     }
-    return repository.resolve(
-      drama,
-      await _verified(episode),
-      quality: quality,
-    );
-  });
+    return plan;
+  }
 
   Future<PlaybackPlan?> fallback(PlaybackPlan current) =>
       _load(() => repository.fallback(current));
